@@ -142,3 +142,15 @@
 "更新" = "Update";
 "此版本不再提醒" = "Skip this version";
 "忽略" = "Later";
+"从「文件」选择 IPA" = "Choose an IPA from Files";
+"也可以把 .ipa 放进「文件」App 里本应用的文件夹" = "Or drop the .ipa into this app's folder in Files";
+"这个版本没有写更新日志。" = "This release has no changelog.";
+"原包名" = "Original";
+"还没有 IPA，点上面的区域选一个吧。" = "No IPA yet — tap the area above to pick one.";
+"只改 8 字节，不注入任何文件。产物未签名，越狱设备可用 TrollStore 装，未越狱设备需要重签。" = "Patches 8 bytes and injects nothing. The output is unsigned: install with TrollStore on jailbroken devices, or re-sign it yourself.";
+"暂无日志" = "No log yet";
+"还没有找到 IPA。\n用「文件」App 把 .ipa 放到本应用的文件夹里。" = "No IPA found yet.\nUse the Files app to put an .ipa into this app's folder.";
+"去OreUI+注入" = "Remove OreUI + inject";
+"仅去OreUI" = "Remove OreUI only";
+"开始处理…" = "Starting…";
+"%lu 条" = "%lu entries";

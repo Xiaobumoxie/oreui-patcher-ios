@@ -1213,6 +1213,107 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
     return [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 }
 
+
+/* ------------------------------------------------------------------ */
+/* 更新面板：日志可滚动，三个按钮                                       */
+/* ------------------------------------------------------------------ */
+
+@interface OPUpdateSheet : UIViewController
+@property (nonatomic, copy) NSString *versionText;
+@property (nonatomic, copy) NSString *notes;
+@property (nonatomic, copy) void (^onUpdate)(void);
+@property (nonatomic, copy) void (^onSkip)(void);
+@end
+
+@implementation OPUpdateSheet
+{
+    UIScrollView *_scroll;
+    UITextView *_text;
+}
+
+- (void)viewDidLoad
+{
+    [super viewDidLoad];
+    self.view.backgroundColor = OPGroupedBG();
+
+    UILabel *title = OPLabel(OPF(T(@"发现新版本 %@"), self.versionText),
+                             OPFont(UIFontTextStyleTitle2, UIFontWeightBold), OPLabelColor());
+
+    _text = [[UITextView alloc] init];
+    _text.translatesAutoresizingMaskIntoConstraints = NO;
+    _text.editable = NO;
+    _text.selectable = YES;
+    _text.backgroundColor = OPCardBG();
+    _text.layer.cornerRadius = 14.0;
+    _text.clipsToBounds = YES;
+    _text.textContainerInset = UIEdgeInsetsMake(14, 12, 14, 12);
+    _text.textColor = OPLabelColor();
+    _text.font = OPFont(UIFontTextStyleSubheadline, UIFontWeightRegular);
+    _text.text = self.notes.length ? self.notes : T(@"这个版本没有写更新日志。");
+
+    UIButton *update = [UIButton buttonWithType:UIButtonTypeSystem];
+    [update setTitle:T(@"更新") forState:UIControlStateNormal];
+    [update setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    update.titleLabel.font = OPFont(UIFontTextStyleHeadline, UIFontWeightSemibold);
+    update.backgroundColor = OPAccentColor();
+    update.layer.cornerRadius = 12.0;
+    update.clipsToBounds = YES;
+    [update addTarget:self action:@selector(updateTapped) forControlEvents:UIControlEventTouchUpInside];
+    update.translatesAutoresizingMaskIntoConstraints = NO;
+    [update.heightAnchor constraintEqualToConstant:50.0].active = YES;
+
+    UIButton *skip = [UIButton buttonWithType:UIButtonTypeSystem];
+    [skip setTitle:T(@"此版本不再提醒") forState:UIControlStateNormal];
+    [skip setTitleColor:OPAccentColor() forState:UIControlStateNormal];
+    skip.titleLabel.font = OPFont(UIFontTextStyleSubheadline, UIFontWeightSemibold);
+    skip.layer.cornerRadius = 12.0;
+    skip.layer.borderWidth = 1.0;
+    skip.layer.borderColor = OPAccentColor().CGColor;
+    [skip addTarget:self action:@selector(skipTapped) forControlEvents:UIControlEventTouchUpInside];
+    skip.translatesAutoresizingMaskIntoConstraints = NO;
+    [skip.heightAnchor constraintEqualToConstant:50.0].active = YES;
+    UIButton *later = [UIButton buttonWithType:UIButtonTypeSystem];
+    [later setTitle:T(@"忽略") forState:UIControlStateNormal];
+    later.titleLabel.font = OPFont(UIFontTextStyleBody, UIFontWeightRegular);
+    [later addTarget:self action:@selector(laterTapped) forControlEvents:UIControlEventTouchUpInside];
+    later.translatesAutoresizingMaskIntoConstraints = NO;
+    [later.heightAnchor constraintEqualToConstant:44.0].active = YES;
+
+    UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:@[title, _text, update, skip, later]];
+    box.axis = UILayoutConstraintAxisVertical;
+    box.spacing = 12.0;
+    box.translatesAutoresizingMaskIntoConstraints = NO;
+    [box setCustomSpacing:16.0 afterView:_text];
+    [self.view addSubview:box];
+
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [box.topAnchor constraintEqualToAnchor:safe.topAnchor constant:20],
+        [box.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20],
+        [box.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20],
+        [box.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-16],
+        [_text.heightAnchor constraintGreaterThanOrEqualToConstant:160],
+    ]];
+}
+
+- (void)viewWillLayoutSubviews
+{
+    [super viewWillLayoutSubviews];
+    BOOL wide = self.view.bounds.size.width > 560.0;
+    self.preferredContentSize = CGSizeMake(wide ? 480 : self.view.bounds.size.width,
+                                           wide ? 520 : self.view.bounds.size.height);
+}
+
+- (void)updateTapped { [self finish:self.onUpdate]; }
+- (void)skipTapped   { [self finish:self.onSkip]; }
+- (void)laterTapped  { [self finish:nil]; }
+
+- (void)finish:(void (^)(void))then
+{
+    [self dismissViewControllerAnimated:YES completion:^{ if (then) then(); }];
+}
+@end
+
 @implementation OPViewController
 
 - (void)viewDidLoad
@@ -2406,27 +2507,29 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
         OPDebugUI(@"用户选择不再提醒 %@", tag);
         return;
     }
-    if (self.presentedViewController) return;
+    if (self.presentedViewController || self.busy) return;
 
-    NSString *notes = OPPlainReleaseNotes(body);
-    if (notes.length > 900) notes = [[notes substringToIndex:900] stringByAppendingString:@"…"];
+    NSString *shown = [tag hasPrefix:@"v"] || [tag hasPrefix:@"V"] ? [tag substringFromIndex:1] : tag;
+    OPUpdateSheet *sheet = [[OPUpdateSheet alloc] init];
+    sheet.versionText = shown;
+    sheet.notes = OPPlainReleaseNotes(body);
+    sheet.modalPresentationStyle = UIModalPresentationFormSheet;
+    if (@available(iOS 13.0, *)) sheet.modalInPresentation = NO;
 
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:OPF(T(@"发现新版本 %@"), tag)
-                                                              message:notes
-                                                       preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:T(@"更新") style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+    __weak typeof(self) weakSelf = self;
+    sheet.onUpdate = ^{
         NSString *url = download.length ? download : [OP_REPO_URL stringByAppendingString:@"/releases/latest"];
         OPDebugUI(@"打开下载 %@", url);
         [[UIApplication sharedApplication] openURL:[NSURL URLWithString:url]
                                            options:@{}
                                  completionHandler:nil];
-    }]];
-    [a addAction:[UIAlertAction actionWithTitle:T(@"此版本不再提醒") style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+        (void)weakSelf;
+    };
+    sheet.onSkip = ^{
         [[NSUserDefaults standardUserDefaults] setObject:tag forKey:@"OPSkipVersion"];
         OPDebugUI(@"不再提醒 %@", tag);
-    }]];
-    [a addAction:[UIAlertAction actionWithTitle:T(@"忽略") style:UIAlertActionStyleCancel handler:nil]];
-    [self presentViewController:a animated:YES completion:nil];
+    };
+    [self presentViewController:sheet animated:YES completion:nil];
 }
 
 - (void)openGroupChat
@@ -2453,7 +2556,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
     UILabel *head = OPLabel(@"5 · 鸣谢", OPFont(UIFontTextStyleHeadline, UIFontWeightSemibold), OPLabelColor());
 
     UIStackView *info = [[UIStackView alloc] initWithArrangedSubviews:@[
-        [self creditsInfoRow:T(@"项目作者") value:@"xiaoli"],
+        [self creditsInfoRow:T(@"项目作者") value:@"xiaoli、银果集团"],
         [self creditsInfoRow:T(@"逆向与补丁思路贡献") value:@"奕帆雨顺"],
         [self creditsInfoRow:T(@"测试与反馈") value:@"xiaoli、奕帆雨顺、银果集团、开朗的2年"],
         [self creditsInfoRow:T(@"特别鸣谢")
@@ -2544,7 +2647,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
 - (void)showAbout
 {
     NSDictionary *info = [[NSBundle mainBundle] infoDictionary];
-    NSString *msg = [NSString stringWithFormat:@"%@\n\n%@\n%@\n%@\n%@\n\n%@ %@ (%@)",
+    NSString *msg = [NSString stringWithFormat:@"%@\n\n%@\n%@\n%@\n%@\n%@\n\n%@ %@ (%@)",
         T(@"把你砸壳的 Minecraft IPA 打上「去掉 Ore UI」补丁，再重新打包。"),
         T(@"• 全程在本机完成，不联网、不上传"),
         T(@"• 产物没有签名：越狱设备用 TrollStore 装，未越狱设备要用你自己的证书重签"),
@@ -2887,6 +2990,44 @@ static int runLocate(const char *path)
     return 0;
 }
 
+static int runUpdateDemo(int argc, char *argv[]);
+
+
+static int runUpdateDemo(int argc, char *argv[])
+{
+    if (argc < 7) {
+        fprintf(stderr, "usage: OreUIPatcher updatedemo <w> <h> <scale> <out.png> <notesfile>\n");
+        return 2;
+    }
+    CGFloat w = (CGFloat)atof(argv[2]);
+    CGFloat h = (CGFloat)atof(argv[3]);
+    NSString *out = [NSString stringWithUTF8String:argv[5]];
+    NSString *notesPath = [NSString stringWithUTF8String:argv[6]];
+    NSString *raw = [NSString stringWithContentsOfFile:notesPath encoding:NSUTF8StringEncoding error:NULL];
+
+    OPUpdateSheet *sheet = [[OPUpdateSheet alloc] init];
+    sheet.versionText = @"1.8.1";
+    sheet.notes = OPPlainReleaseNotes(raw ?: @"- 示例更新日志\n- 第二行");
+
+    UIWindow *win = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, w, h)];
+    win.rootViewController = sheet;
+    [win makeKeyAndVisible];
+    [sheet loadViewIfNeeded];
+    [sheet.view layoutIfNeeded];
+    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.2]];
+
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.scale = 2.0;
+    UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(w, h) format:fmt];
+    UIImage *img = [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        [sheet.view drawViewHierarchyInRect:CGRectMake(0, 0, w, h) afterScreenUpdates:YES];
+    }];
+    NSData *png = UIImagePNGRepresentation(img);
+    BOOL ok = [png writeToFile:out atomically:YES];
+    printf("updatedemo %s ok=%d bytes=%lu\n", out.UTF8String, (int)ok, (unsigned long)png.length);
+    return ok ? 0 : 1;
+}
+
 static int runSnapshot(int argc, char *argv[])
 {
     if (argc < 6) {
@@ -3100,6 +3241,9 @@ int main(int argc, char *argv[])
         }
         if (argc >= 2 && strcmp(argv[1], "selftest") == 0) {
             return runSelfTest();
+        }
+        if (argc >= 7 && strcmp(argv[1], "updatedemo") == 0) {
+            return runUpdateDemo(argc, argv);
         }
         if (argc >= 2 && strcmp(argv[1], "updatecheck") == 0) {
             NSString *cur = [[[NSBundle mainBundle] infoDictionary] objectForKey:@"CFBundleShortVersionString"] ?: @"0";
