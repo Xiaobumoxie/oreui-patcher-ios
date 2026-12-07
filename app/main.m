@@ -1,0 +1,2890 @@
+// OreUI Patcher for iOS — native app version of the OreUI_Patcher tool.
+// Core patch logic ported from main.py; IPA is rewritten entry-by-entry without
+// ever unpacking the whole archive.
+
+#import <UIKit/UIKit.h>
+#import <Foundation/Foundation.h>
+
+#include <math.h>
+#include <mach/mach.h>
+#include <mach/task_info.h>
+#include <string.h>
+#include <stdlib.h>
+
+#include "macho.h"
+#include "inject.h"
+#include "zipipa.h"
+
+static const uint8_t kPatchBytes[8] = {0x00, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6};
+
+/* ------------------------------------------------------------------ */
+/* Colours (iOS 12 has no dynamic colours, so fall back politely)      */
+/* ------------------------------------------------------------------ */
+
+static UIColor *OPGroupedBG(void)
+{
+    if (@available(iOS 13.0, *)) return [UIColor systemGroupedBackgroundColor];
+    return [UIColor colorWithRed:0.949f green:0.949f blue:0.969f alpha:1.0f];
+}
+
+static UIColor *OPCardBG(void)
+{
+    if (@available(iOS 13.0, *)) return [UIColor secondarySystemGroupedBackgroundColor];
+    return [UIColor whiteColor];
+}
+
+static UIColor *OPLabelColor(void)
+{
+    if (@available(iOS 13.0, *)) return [UIColor labelColor];
+    return [UIColor blackColor];
+}
+
+static UIColor *OPSecondaryLabelColor(void)
+{
+    if (@available(iOS 13.0, *)) return [UIColor secondaryLabelColor];
+    return [UIColor colorWithWhite:0.42f alpha:1.0f];
+}
+
+static UIColor *OPAccentColor(void)
+{
+    if (@available(iOS 13.0, *)) return [UIColor systemBlueColor];
+    return [UIColor colorWithRed:0.0f green:0.478f blue:1.0f alpha:1.0f];
+}
+
+static UIColor *OPRedColor(void)
+{
+    if (@available(iOS 13.0, *)) return [UIColor systemRedColor];
+    return [UIColor colorWithRed:1.0f green:0.231f blue:0.188f alpha:1.0f];
+}
+
+static UIFont *OPmonoFont(CGFloat size)
+{
+    if (@available(iOS 13.0, *)) return [UIFont monospacedSystemFontOfSize:size weight:UIFontWeightRegular];
+    return [UIFont fontWithName:@"Menlo" size:size] ?: [UIFont systemFontOfSize:size];
+}
+
+static UIFont *OPFont(UIFontTextStyle style, UIFontWeight weight)
+{
+    UIFont *base = [UIFont preferredFontForTextStyle:style];
+    UIFontDescriptor *d = [base.fontDescriptor fontDescriptorWithSymbolicTraits:
+                           weight >= UIFontWeightSemibold ? UIFontDescriptorTraitBold : 0];
+    UIFont *f = d ? [UIFont fontWithDescriptor:d size:0] : base;
+    return [[UIFontMetrics metricsForTextStyle:style] scaledFontForFont:f];
+}
+
+/* ------------------------------------------------------------------ */
+/* Localisation (zh-Hans / zh-Hant / zh-HK / en / ja / ko)            */
+/* ------------------------------------------------------------------ */
+
+static NSString *const kOPLangDefaultsKey = @"OPLangCode";
+static NSDictionary *gOPStrings = nil;
+static NSString *gOPLangCode = nil;
+
+static NSArray<NSArray<NSString *> *> *OPLangTable(void)
+{
+    return @[
+        @[@"auto",    @"跟随系统"],
+        @[@"zh-Hans", @"简体中文"],
+        @[@"zh-Hant", @"繁體中文（台灣）"],
+        @[@"zh-HK",   @"繁體中文（香港）"],
+        @[@"en",      @"English"],
+        @[@"ja",      @"日本語"],
+        @[@"ko",      @"한국어"],
+    ];
+}
+
+static NSString *OPResolvedLang(void)
+{
+    const char *env = getenv("OP_LANG");
+    if (env && *env) return [NSString stringWithUTF8String:env];
+    NSString *code = [[NSUserDefaults standardUserDefaults] stringForKey:kOPLangDefaultsKey];
+    if (code.length && ![code isEqualToString:@"auto"]) return code;
+    for (NSString *lang in [NSLocale preferredLanguages]) {
+        if ([lang hasPrefix:@"zh-Hant"] || [lang hasPrefix:@"zh-TW"]) return @"zh-Hant";
+        if ([lang hasPrefix:@"zh-HK"] || [lang hasPrefix:@"zh-MO"]) return @"zh-HK";
+        if ([lang hasPrefix:@"zh"]) return @"zh-Hans";
+        if ([lang hasPrefix:@"ja"]) return @"ja";
+        if ([lang hasPrefix:@"ko"]) return @"ko";
+        if ([lang hasPrefix:@"en"]) return @"en";
+    }
+    return @"en";
+}
+
+static void OPLoadLanguage(void)
+{
+    NSString *code = OPResolvedLang();
+    gOPStrings = nil;
+    gOPLangCode = code;
+    if ([code isEqualToString:@"zh-Hans"]) return;   /* source strings are zh-Hans */
+    NSString *path = [[NSBundle mainBundle] pathForResource:code ofType:@"strings" inDirectory:@"Langs"];
+    if (path) gOPStrings = [NSDictionary dictionaryWithContentsOfFile:path];
+    if (!gOPStrings) gOPLangCode = @"zh-Hans";
+}
+
+static NSString *T(NSString *zh)
+{
+    if (!gOPLangCode) OPLoadLanguage();
+    NSString *v = gOPStrings[zh];
+    return v ?: zh;
+}
+
+static NSString *OPF(NSString *zhFmt, ...)
+{
+    NSString *fmt = T(zhFmt);
+    va_list ap;
+    va_start(ap, zhFmt);
+    NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    return s;
+}
+
+/* ---------------- debug log ---------------- */
+
+static BOOL gOPDebugOn = NO;
+static NSString *gOPDebugPath = nil;
+static CFAbsoluteTime gOPDebugStart = 0;
+
+static NSString *OPDocumentsPath(void)
+{
+    NSString *d = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+    if (d.length) return d;
+    NSString *t = NSTemporaryDirectory();
+    return t.length ? t : @"/tmp";   /* 极端情况下也不返回 nil，避免上层抛异常 */
+}
+
+static NSString *OPDebugPath(void)
+{
+    if (gOPDebugPath) return gOPDebugPath;
+    NSString *docs = OPDocumentsPath();
+    gOPDebugPath = [docs stringByAppendingPathComponent:@"OreUI-Debug.log"];
+    return gOPDebugPath;
+}
+
+static unsigned long long OPFreeDiskBytes(void)
+{
+    NSDictionary *a = [[NSFileManager defaultManager] attributesOfFileSystemForPath:NSHomeDirectory() error:NULL];
+    return [a[NSFileSystemFreeSize] unsignedLongLongValue];
+}
+
+static double OPResidentMB(void)
+{
+    struct mach_task_basic_info info;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
+                  (task_info_t)&info, &count) != KERN_SUCCESS) return -1;
+    return (double)info.resident_size / (1024.0 * 1024.0);
+}
+
+static void OPDebugAppendString(NSString *text)
+{
+    if (!gOPDebugOn || text.length == 0) return;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *path = OPDebugPath();
+    if (![fm fileExistsAtPath:path]) {
+        [fm createFileAtPath:path contents:nil attributes:nil];
+    }
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+    if (!fh) return;
+    @try {
+        [fh seekToEndOfFile];
+        [fh writeData:[text dataUsingEncoding:NSUTF8StringEncoding]];
+    } @catch (NSException *e) {
+        /* 写日志失败绝不能影响主流程 */
+    } @finally {
+        [fh closeFile];
+    }
+}
+
+/* 级别：D=debug I=info W=warn E=error；category 用来分组（ui/engine/io/sys） */
+static void OPDebugL(const char *level, const char *category, NSString *fmt, ...)
+{
+    if (!gOPDebugOn) return;
+    va_list ap;
+    va_start(ap, fmt);
+    NSString *body = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+
+    NSDateFormatter *df = [[NSDateFormatter alloc] init];
+    df.dateFormat = @"HH:mm:ss.SSS";
+    double up = (CFAbsoluteTimeGetCurrent() - gOPDebugStart) * 1000.0;
+    OPDebugAppendString([NSString stringWithFormat:@"[%@ +%.0fms] %s/%-6s %@\n",
+                         [df stringFromDate:[NSDate date]], up,
+                         level, category ? category : "-", body]);
+}
+
+#define OPDebug(fmt, ...)      OPDebugL("I", "app",    fmt, ##__VA_ARGS__)
+#define OPDebugUI(fmt, ...)    OPDebugL("I", "ui",     fmt, ##__VA_ARGS__)
+#define OPDebugEng(fmt, ...)   OPDebugL("I", "engine", fmt, ##__VA_ARGS__)
+#define OPDebugIO(fmt, ...)    OPDebugL("D", "io",     fmt, ##__VA_ARGS__)
+#define OPDebugSys(fmt, ...)   OPDebugL("I", "sys",    fmt, ##__VA_ARGS__)
+#define OPDebugWarn(fmt, ...)  OPDebugL("W", "app",    fmt, ##__VA_ARGS__)
+#define OPDebugErr(fmt, ...)   OPDebugL("E", "app",    fmt, ##__VA_ARGS__)
+
+static void OPHandleUncaughtException(NSException *e)
+{
+    OPDebugAppendString([NSString stringWithFormat:
+        @"\n!!!! UNCAUGHT EXCEPTION %@: %@\n%@\n",
+        e.name, e.reason,
+        [e.callStackSymbols componentsJoinedByString:@"\n"]]);
+}
+
+static void OPInstallExceptionLogger(void)
+{
+    NSSetUncaughtExceptionHandler(&OPHandleUncaughtException);
+}
+
+static NSString *OPEnvironmentSummary(void)
+{
+    NSDictionary *info = [[NSBundle mainBundle] infoDictionary];
+    UIDevice *dev = [UIDevice currentDevice];
+    CGRect screen = [UIScreen mainScreen].bounds;
+    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfFileSystemForPath:NSHomeDirectory() error:NULL];
+    unsigned long long total = [attrs[NSFileSystemSize] unsignedLongLongValue];
+    NSString *bundlePath = [[NSBundle mainBundle] bundlePath] ?: @"?";
+    NSString *docsPath = OPDocumentsPath();
+    return [NSString stringWithFormat:
+        @"%@ %@ (%@) · %@ %@ · 屏幕 %.0fx%.0f @%.0fx\n"
+         "bundle=%s\n"
+         "docs=%s\n"
+         "磁盘 可用 %.1f GB / 共 %.1f GB · 进程 %.0f MB · 语言 %@ · 低电量 %@",
+        info[@"CFBundleName"] ?: @"OreUI Patcher",
+        info[@"CFBundleShortVersionString"] ?: @"?", info[@"CFBundleVersion"] ?: @"?",
+        dev.systemName, dev.systemVersion,
+        screen.size.width, screen.size.height, [UIScreen mainScreen].scale,
+        [bundlePath UTF8String],
+        [docsPath UTF8String],
+        (double)OPFreeDiskBytes() / 1073741824.0, (double)total / 1073741824.0,
+        OPResidentMB(), OPResolvedLang(),
+        [NSProcessInfo processInfo].lowPowerModeEnabled ? @"是" : @"否"];
+}
+/* 「用…打开 / 分享」进来的文件会被 iOS 先放进 Documents/Inbox，
+   我们用完（复制到 Documents）后要把这份原件清掉，否则会一直躺着占空间。 */
+static void OPCleanInbox(NSTimeInterval olderThan)
+{
+    NSString *docs = OPDocumentsPath();
+    NSString *inbox = [docs stringByAppendingPathComponent:@"Inbox"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:inbox error:NULL];
+    NSDate *now = [NSDate date];
+    for (NSString *name in items) {
+        NSString *path = [inbox stringByAppendingPathComponent:name];
+        NSDictionary *attrs = [fm attributesOfItemAtPath:path error:NULL];
+        NSDate *mtime = attrs[NSFileModificationDate];
+        if (olderThan > 0 && mtime && [now timeIntervalSinceDate:mtime] < olderThan) continue;
+        if ([fm removeItemAtPath:path error:NULL]) {
+            OPDebugIO(@"清理 Inbox：%@（%.1f MB）", name,
+                      [attrs[NSFileSize] unsignedLongLongValue] / 1048576.0);
+        }
+    }
+}
+
+static void OPDebugSetEnabled(BOOL on)
+{
+    gOPDebugOn = on;
+    [[NSUserDefaults standardUserDefaults] setBool:on forKey:@"OPDebugEnabled"];
+    if (!on) return;
+
+    if (gOPDebugStart == 0) gOPDebugStart = CFAbsoluteTimeGetCurrent();
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *path = OPDebugPath();
+    NSDictionary *attrs = [fm attributesOfItemAtPath:path error:NULL];
+    if ([attrs[NSFileSize] unsignedLongLongValue] > 8 * 1024 * 1024) {
+        [fm removeItemAtPath:[path stringByAppendingString:@".1"] error:NULL];
+        [fm moveItemAtPath:path toPath:[path stringByAppendingString:@".1"] error:NULL];
+    }
+
+    NSDateFormatter *hdf = [[NSDateFormatter alloc] init];
+    hdf.dateFormat = @"yyyy-MM-dd HH:mm:ss ZZZ";
+    OPDebugAppendString([NSString stringWithFormat:@"\n===== session %@ =====\n%@\n",
+                         [hdf stringFromDate:[NSDate date]], OPEnvironmentSummary()]);
+    OPDebug(@"调试日志开启（等级 D/I/W/E，分类 app/ui/engine/io/sys）");
+}
+
+/* ------------------------------------------------------------------ */
+/* Small helpers                                                       */
+/* ------------------------------------------------------------------ */
+
+static UILabel *OPLabel(NSString *text, UIFont *font, UIColor *color)
+{
+    UILabel *l = [[UILabel alloc] init];
+    l.text = T(text);
+    l.font = font;
+    l.textColor = color;
+    l.numberOfLines = 0;
+    l.translatesAutoresizingMaskIntoConstraints = NO;
+    if (@available(iOS 10.0, *)) l.adjustsFontForContentSizeCategory = YES;
+    return l;
+}
+
+static UIView *OPCard(UIView *content)
+{
+    UIView *card = [[UIView alloc] init];
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    card.backgroundColor = OPCardBG();
+    card.layer.cornerRadius = 14.0;
+    if (@available(iOS 13.0, *)) card.layer.cornerCurve = @"continuous";
+    content.translatesAutoresizingMaskIntoConstraints = NO;
+    [card addSubview:content];
+    [NSLayoutConstraint activateConstraints:@[
+        [content.topAnchor constraintEqualToAnchor:card.topAnchor constant:16],
+        [content.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16],
+        [content.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16],
+        [content.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-16],
+    ]];
+    return card;
+}
+
+static NSString *OPHumanSize(unsigned long long bytes)
+{
+    NSByteCountFormatter *f = [[NSByteCountFormatter alloc] init];
+    f.countStyle = NSByteCountFormatterCountStyleFile;
+    return [f stringFromByteCount:(long long)bytes];
+}
+
+/* The three dylibs shipped inside the app bundle (Dylibs/). */
+static NSArray<NSString *> *OPDylibPaths(void)
+{
+    static NSArray<NSString *> *cached = nil;
+    if (cached) return cached;
+
+    NSMutableArray *out = [NSMutableArray array];
+    NSArray *names = @[@"HyniSign", @"libhynisloader", @"HyniSwizzleFPS"];
+    NSString *dir = [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"Dylibs"];
+    for (NSString *base in names) {
+        NSString *p = [dir stringByAppendingPathComponent:[base stringByAppendingString:@".dylib"]];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:p]) [out addObject:p];
+    }
+    cached = out;
+    return cached;
+}
+
+static const NSInteger OPInjectModeIndex = 1;
+
+/* ------------------------------------------------------------------ */
+/* Patching engine                                                     */
+/* ------------------------------------------------------------------ */
+
+@protocol OPEngineDelegate <NSObject>
+- (void)engineLog:(NSString *)line;
+- (void)engineProgress:(float)progress status:(NSString *)status;
+@end
+
+@interface OPEngine : NSObject
+@property (nonatomic, weak) id<OPEngineDelegate> delegate;
+@property (nonatomic, copy) NSString *workBinary;
+@property (nonatomic, copy) NSString *workPlist;
+- (NSString *)patchIPA:(NSString *)srcPath dylibs:(NSArray<NSString *> *)dylibPaths
+                bundleID:(NSString *)newBundleID error:(NSString **)errorOut;
+@end
+
+@implementation OPEngine
+
+- (void)logLine:(NSString *)line
+{
+    id<OPEngineDelegate> d = self.delegate;
+    if (d && [d respondsToSelector:@selector(engineLog:)]) [d engineLog:line];
+}
+
+- (void)progress:(float)p status:(NSString *)s
+{
+    id<OPEngineDelegate> d = self.delegate;
+    if (d && [d respondsToSelector:@selector(engineProgress:status:)]) [d engineProgress:p status:s];
+}
+
+- (NSString *)fail:(NSString *)msg error:(NSString **)errorOut
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (self.workBinary) { [fm removeItemAtPath:self.workBinary error:NULL]; self.workBinary = nil; }
+    if (self.workPlist)  { [fm removeItemAtPath:self.workPlist error:NULL];  self.workPlist = nil; }
+    if (errorOut) *errorOut = msg;
+    return nil;
+}
+
+- (NSString *)patchIPA:(NSString *)srcPath dylibs:(NSArray<NSString *> *)dylibPaths
+                bundleID:(NSString *)newBundleID error:(NSString **)errorOut
+{
+    char err[512] = {0};
+    zip_reader zr;
+    memset(&zr, 0, sizeof(zr));
+    NSString *outPath = nil;
+    zip_writer zw;
+    memset(&zw, 0, sizeof(zw));
+    BOOL writerOpen = NO;
+
+    CFAbsoluteTime tAll = CFAbsoluteTimeGetCurrent();
+    CFAbsoluteTime tStage = tAll;
+    NSDictionary *srcAttrs = [[NSFileManager defaultManager] attributesOfItemAtPath:srcPath error:NULL];
+    unsigned long long srcSize = [srcAttrs[NSFileSize] unsignedLongLongValue];
+    OPDebugEng(@"==== 开始处理 %@ · %.1f MB · 模式=%@ · 包名=%@ · 磁盘可用 %.1f GB · 进程 %.0f MB",
+               srcPath.lastPathComponent, srcSize / 1048576.0,
+               dylibPaths.count ? @"去OreUI+注入" : @"仅去OreUI",
+               newBundleID.length ? newBundleID : @"(原包名)",
+               OPFreeDiskBytes() / 1073741824.0, OPResidentMB());
+
+    [self progress:0.02f status:T(@"打开 IPA…")];
+    [self logLine:OPF(@"源文件：%@", srcPath.lastPathComponent)];
+
+    if (zip_open(&zr, srcPath.fileSystemRepresentation, err, sizeof(err)) != 0) {
+        OPDebugErr(@"zip_open 失败：%s", err);
+        return [self fail:OPF(@"不是有效的 IPA/ZIP：%s", err) error:errorOut];
+    }
+    OPDebugEng(@"zip 打开：%zu entry, cd 解析完成，用时 %.0f ms", zr.n,
+               (CFAbsoluteTimeGetCurrent() - tStage) * 1000.0);
+    tStage = CFAbsoluteTimeGetCurrent();
+
+    /* 1. Info.plist -> CFBundleExecutable */
+    long plistIdx = -1;
+    for (size_t i = 0; i < zr.n; i++) {
+        const char *n = zr.ents[i].name;
+        size_t l = strlen(n);
+        if (l > 15 && strncmp(n, "Payload/", 8) == 0 && strcmp(n + l - 15, ".app/Info.plist") == 0) {
+            plistIdx = (long)i;
+            break;
+        }
+    }
+    if (plistIdx < 0) {
+        zip_close(&zr);
+        return [self fail:@"这个包里找不到 Payload/*.app/Info.plist" error:errorOut];
+    }
+
+    NSString *appDir = [NSString stringWithUTF8String:zr.ents[plistIdx].name];
+    appDir = [appDir stringByDeletingLastPathComponent];
+
+    self.workPlist = [NSTemporaryDirectory() stringByAppendingPathComponent:@"op_info.plist"];
+    [[NSFileManager defaultManager] removeItemAtPath:self.workPlist error:NULL];
+    if (zip_extract(&zr, (size_t)plistIdx, self.workPlist.fileSystemRepresentation, err, sizeof(err)) != 0) {
+        zip_close(&zr);
+        return [self fail:OPF(@"读取 Info.plist 失败：%s", err) error:errorOut];
+    }
+
+    NSDictionary *info = nil;
+    NSData *plistData = [NSData dataWithContentsOfFile:self.workPlist];
+    if (plistData) {
+        info = [NSPropertyListSerialization propertyListWithData:plistData
+                                                         options:0
+                                                          format:NULL
+                                                           error:NULL];
+    }
+    NSString *exeName = info[@"CFBundleExecutable"];
+    NSString *version = info[@"CFBundleShortVersionString"];
+    NSString *build   = info[@"CFBundleVersion"];
+    NSString *bundleId = info[@"CFBundleIdentifier"];
+    if (![exeName isKindOfClass:[NSString class]] || exeName.length == 0) exeName = @"minecraftpe";
+
+    NSString *binEntryName = [appDir stringByAppendingPathComponent:exeName];
+    long binIdx = zip_find(&zr, binEntryName.UTF8String);
+    if (binIdx < 0) {
+        NSString *suffix = OPF(@"/%@", exeName);
+        binIdx = zip_find_suffix(&zr, suffix.UTF8String);
+    }
+    if (binIdx < 0) {
+        zip_close(&zr);
+        return [self fail:OPF(@"找不到可执行文件 %@", exeName) error:errorOut];
+    }
+
+    NSMutableDictionary<NSString *, NSString *> *replacedPlists = [NSMutableDictionary dictionary];
+    BOOL renameBundle = (newBundleID.length > 0 && ![newBundleID isEqualToString:bundleId ?: @""]);
+    if (renameBundle) {
+        if (![newBundleID containsString:@"."]) {
+            zip_close(&zr);
+            return [self fail:T(@"包名要像 com.example.minecraft 这样，至少包含一个点") error:errorOut];
+        }
+        NSMutableDictionary *mutable = [info mutableCopy];
+        mutable[@"CFBundleIdentifier"] = newBundleID;
+        NSData *out = [NSPropertyListSerialization dataWithPropertyList:mutable
+                                                                 format:NSPropertyListBinaryFormat_v1_0
+                                                                options:0
+                                                                  error:NULL];
+        if (!out || ![out writeToFile:self.workPlist atomically:YES]) {
+            zip_close(&zr);
+            return [self fail:T(@"写入新的 Info.plist 失败") error:errorOut];
+        }
+        replacedPlists[[NSString stringWithUTF8String:zr.ents[plistIdx].name]] = self.workPlist;
+        [self logLine:OPF(@"包名：%@ → %@", bundleId ?: @"?", newBundleID)];
+
+        // 扩展（.appex）也要跟着改，否则会被当成原 App 的一部分
+        NSString *pluginPrefix = [appDir stringByAppendingString:@"/PlugIns/"];
+        int extIndex = 0;
+        for (size_t i = 0; i < zr.n; i++) {
+            NSString *n = [NSString stringWithUTF8String:zr.ents[i].name];
+            if (![n hasPrefix:pluginPrefix] || ![n hasSuffix:@"/Info.plist"]) continue;
+            NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                             [NSString stringWithFormat:@"op_ext_%d.plist", extIndex++]];
+            if (zip_extract(&zr, i, tmp.fileSystemRepresentation, err, sizeof(err)) != 0) continue;
+            NSData *d = [NSData dataWithContentsOfFile:tmp];
+            id parsed = d ? [NSPropertyListSerialization propertyListWithData:d
+                                                                     options:NSPropertyListMutableContainers
+                                                                      format:NULL
+                                                                       error:NULL] : nil;
+            if (![parsed isKindOfClass:[NSDictionary class]]) continue;
+            NSMutableDictionary *ei = [parsed mutableCopy];
+            NSString *oldID = ei[@"CFBundleIdentifier"] ?: @"";
+            NSString *leaf = oldID.lastPathComponent.length ? oldID.lastPathComponent : @"ext";
+            ei[@"CFBundleIdentifier"] = [NSString stringWithFormat:@"%@.%@", newBundleID, leaf];
+            NSData *nd = [NSPropertyListSerialization dataWithPropertyList:ei format:NSPropertyListBinaryFormat_v1_0 options:0 error:NULL];
+            if (nd && [nd writeToFile:tmp atomically:YES]) replacedPlists[n] = tmp;
+        }
+    }
+
+    [self logLine:OPF(@"应用：%@", bundleId ?: @"?")];
+    [self logLine:OPF(@"版本：%@ (%@)", version ?: @"?", build ?: @"?")];
+    [self progress:0.08f status:T(@"解开主程序…")];
+
+    /* 2. extract the big binary to a temp file */
+    self.workBinary = [NSTemporaryDirectory() stringByAppendingPathComponent:@"op_binary.bin"];
+    [[NSFileManager defaultManager] removeItemAtPath:self.workBinary error:NULL];
+    CFAbsoluteTime tExtract = CFAbsoluteTimeGetCurrent();
+    OPDebugEng(@"主程序 entry=%@ csize=%.1f MB usize=%.1f MB method=%u",
+               binEntryName, zr.ents[binIdx].csize / 1048576.0,
+               zr.ents[binIdx].usize / 1048576.0, zr.ents[binIdx].method);
+    if (zip_extract(&zr, (size_t)binIdx, self.workBinary.fileSystemRepresentation, err, sizeof(err)) != 0) {
+        zip_close(&zr);
+        return [self fail:OPF(@"解开主程序失败：%s", err) error:errorOut];
+    }
+
+    /* 3. locate + patch */
+    [self progress:0.25f status:T(@"分析 Mach-O…")];
+    mo_t mo;
+    int mfd = -1;
+    mo_cand cand;
+    memset(&cand, 0, sizeof(cand));
+    if (mo_open(&mo, self.workBinary.fileSystemRepresentation, &mfd, err, sizeof(err)) != 0) {
+        zip_close(&zr);
+        return [self fail:OPF(@"Mach-O 解析失败：%s", err) error:errorOut];
+    }
+
+    if (mo_locate(&mo, &cand, err, sizeof(err)) != 0) {
+        mo_close(&mo, mfd);
+        zip_close(&zr);
+        return [self fail:OPF(@"定位失败：%s", err) error:errorOut];
+    }
+
+    if (cand.patched) {
+        mo_close(&mo, mfd);
+        zip_close(&zr);
+        return [self fail:@"这个 IPA 已经去过 OreUI 了，无需重复处理" error:errorOut];
+    }
+
+    OPDebugEng(@"解包完成，用时 %.1f s", (CFAbsoluteTimeGetCurrent() - tExtract));
+    OPDebugEng(@"定位命中 %s offset=0x%08llX score=%d（函数起点 %zu 个）",
+               cand.method, (unsigned long long)cand.off, cand.score, mo.nstarts);
+    [self logLine:OPF(@"定位方式：%s", cand.method)];
+    [self logLine:OPF(@"函数偏移：0x%08llX  score=%d",
+              (unsigned long long)cand.off, cand.score)];
+    [self logLine:OPF(@"特征：%s", cand.why)];
+
+    if (mo_locate_and_patch(&mo, &cand, err, sizeof(err)) != 0) {
+        OPDebugErr(@"写补丁失败：%s", err);
+        mo_close(&mo, mfd);
+        zip_close(&zr);
+        return [self fail:OPF(@"写入补丁失败：%s", err) error:errorOut];
+    }
+    OPDebugEng(@"补丁已写入 8 字节 @0x%08llX", (unsigned long long)cand.off);
+    mo_close(&mo, mfd);
+
+    /* 3.5 inject dylibs (optional) */
+    BOOL injecting = (dylibPaths.count > 0);
+    NSMutableArray<NSString *> *linkNames = [NSMutableArray array];
+    if (injecting) {
+        [self progress:0.42f status:T(@"注入 dylib…")];
+        char derr[512] = {0};
+        long freeSpace = inject_free_header_space(self.workBinary.fileSystemRepresentation, derr, sizeof(derr));
+        [self logLine:OPF(@"头部空闲空间：%ld 字节", freeSpace)];
+
+        const char *names[8];
+        int n = 0;
+        for (NSString *p in dylibPaths) {
+            NSString *link = OPF(@"@executable_path/%@", p.lastPathComponent);
+            [linkNames addObject:link];
+            if (n < 8) names[n++] = link.UTF8String;
+        }
+        if (inject_add_dylibs(self.workBinary.fileSystemRepresentation, names, n, derr, sizeof(derr)) != 0) {
+            zip_close(&zr);
+            return [self fail:OPF(@"注入失败：%s", derr) error:errorOut];
+        }
+        for (NSString *link in linkNames) {
+            [self logLine:OPF(@"+ %@", link)];
+        }
+        OPDebugEng(@"注入完成：%lu 条 LC_LOAD_DYLIB（头部空闲 %ld 字节）",
+                   (unsigned long)linkNames.count, freeSpace);
+    }
+
+    [self progress:0.45f status:T(@"重写打包…")];
+
+    /* 4. output name */
+    NSString *stem = [srcPath.lastPathComponent stringByDeletingPathExtension];
+    NSString *dir = [srcPath stringByDeletingLastPathComponent];
+    NSString *suffix = injecting ? @"_No_oreui_all" : @"_No_oreui";
+    outPath = [dir stringByAppendingPathComponent:[stem stringByAppendingString:
+               [suffix stringByAppendingString:@".ipa"]]];
+    int n = 2;
+    while ([[NSFileManager defaultManager] fileExistsAtPath:outPath]) {
+        outPath = [dir stringByAppendingPathComponent:
+                   OPF(@"%@%@_%d.ipa", stem, suffix, n++)];
+    }
+    [[NSFileManager defaultManager] removeItemAtPath:outPath error:NULL];
+
+    OPDebugEng(@"输出 → %@", outPath.lastPathComponent);
+    if (zw_open(&zw, outPath.fileSystemRepresentation, err, sizeof(err)) != 0) {
+        zip_close(&zr);
+        return [self fail:OPF(@"无法创建输出文件：%s", err) error:errorOut];
+    }
+    writerOpen = YES;
+
+    /* 5. rewrite every entry, replacing the binary */
+    size_t total = zr.n;
+    for (size_t i = 0; i < total; i++) {
+        if (injecting) {
+            NSString *entryName = [NSString stringWithUTF8String:zr.ents[i].name];
+            BOOL skip = NO;
+            for (NSString *p in dylibPaths) {
+                NSString *target = [appDir stringByAppendingPathComponent:p.lastPathComponent];
+                if ([entryName isEqualToString:target]) { skip = YES; break; }
+            }
+            if (skip) continue;   /* 旧版本同名 dylib：跳过，稍后用新的覆盖 */
+        }
+        NSString *patchPlistPath = replacedPlists[[NSString stringWithUTF8String:zr.ents[i].name]];
+        int rc;
+        if (i == (size_t)binIdx) {
+            rc = zw_replace_entry(&zw, &zr, i, self.workBinary.fileSystemRepresentation, err, sizeof(err));
+        } else if (patchPlistPath) {
+            rc = zw_replace_entry(&zw, &zr, i, patchPlistPath.fileSystemRepresentation, err, sizeof(err));
+        } else {
+            rc = zw_copy_entry(&zw, &zr, i, err, sizeof(err));
+        }
+        if (rc != 0) {
+            zw_abort(&zw);
+            writerOpen = NO;
+            zip_close(&zr);
+            [[NSFileManager defaultManager] removeItemAtPath:outPath error:NULL];
+            return [self fail:OPF(@"写入第 %zu 项失败：%s", i, err) error:errorOut];
+        }
+        if (i % 256 == 0) {
+            float p = 0.45f + 0.45f * ((float)i / (float)(total ? total : 1));
+            [self progress:p status:OPF(@"重写打包 %zu / %zu", i, total)];
+        }
+    }
+
+    for (NSString *p in dylibPaths) {
+        NSString *zipName = [appDir stringByAppendingPathComponent:p.lastPathComponent];
+        [self progress:0.91f status:OPF(@"打包 %@", p.lastPathComponent)];
+        if (zw_add_file(&zw, zipName.UTF8String, p.fileSystemRepresentation, 0755,
+                        err, sizeof(err)) != 0) {
+            zw_abort(&zw);
+            writerOpen = NO;
+            zip_close(&zr);
+            [[NSFileManager defaultManager] removeItemAtPath:outPath error:NULL];
+            return [self fail:OPF(@"加入 %@ 失败：%s", p.lastPathComponent, err)
+                        error:errorOut];
+        }
+        [self logLine:OPF(@"加入 %@（%llu 字节）", p.lastPathComponent,
+                  [[[NSFileManager defaultManager] attributesOfItemAtPath:p error:NULL][NSFileSize] unsignedLongLongValue])];
+    }
+
+    OPDebugEng(@"重写完 %u entry，用时 %.1f s", zw.count, (CFAbsoluteTimeGetCurrent() - tStage));
+    if (zw_finish(&zw, err, sizeof(err)) != 0) {
+        zw_abort(&zw);
+        writerOpen = NO;
+        zip_close(&zr);
+        [[NSFileManager defaultManager] removeItemAtPath:outPath error:NULL];
+        return [self fail:OPF(@"收尾失败：%s", err) error:errorOut];
+    }
+    zw_abort(&zw);
+    writerOpen = NO;
+
+    /* 6. verify */
+    CFAbsoluteTime tVerify = CFAbsoluteTimeGetCurrent();
+    [self progress:0.95f status:T(@"校验产物…")];
+    uint64_t patchOff = cand.off;
+    zip_close(&zr);
+
+    zip_reader v;
+    memset(&v, 0, sizeof(v));
+    if (zip_open(&v, outPath.fileSystemRepresentation, err, sizeof(err)) == 0) {
+        long vi = zip_find(&v, binEntryName.UTF8String);
+        if (vi < 0) vi = zip_find_suffix(&v, OPF(@"/%@", exeName).UTF8String);
+        uint8_t got[8] = {0};
+        if (vi < 0 || zip_peek(&v, (size_t)vi, patchOff, got, 8, err, sizeof(err)) != 0 ||
+            memcmp(got, kPatchBytes, 8) != 0) {
+            zip_close(&v);
+            [[NSFileManager defaultManager] removeItemAtPath:outPath error:NULL];
+            return [self fail:@"产物校验失败（补丁字节不一致），已删除输出" error:errorOut];
+        }
+        zip_close(&v);
+    } else {
+        [[NSFileManager defaultManager] removeItemAtPath:outPath error:NULL];
+        return [self fail:OPF(@"产物无法重新打开校验：%s", err) error:errorOut];
+    }
+
+    [[NSFileManager defaultManager] removeItemAtPath:self.workBinary error:NULL];
+    [[NSFileManager defaultManager] removeItemAtPath:self.workPlist error:NULL];
+    self.workBinary = nil; self.workPlist = nil;
+
+    NSDictionary *outAttrs = [[NSFileManager defaultManager] attributesOfItemAtPath:outPath error:NULL];
+    unsigned long long outSize = [outAttrs[NSFileSize] unsignedLongLongValue];
+    OPDebugEng(@"校验通过（补丁 8 字节一致），用时 %.2f s", CFAbsoluteTimeGetCurrent() - tVerify);
+    OPDebugEng(@"==== 完成 %@ · %.1f MB → %.1f MB · 总耗时 %.1f s · 磁盘剩余 %.1f GB",
+               outPath.lastPathComponent, srcSize / 1048576.0, outSize / 1048576.0,
+               CFAbsoluteTimeGetCurrent() - tAll, OPFreeDiskBytes() / 1073741824.0);
+
+    [self logLine:OPF(@"产物：%@", outPath.lastPathComponent)];
+    [self progress:1.0f status:T(@"完成")];
+    return outPath;
+}
+
+@end
+
+/* ------------------------------------------------------------------ */
+/* File row                                                            */
+/* ------------------------------------------------------------------ */
+
+@interface OPFileRow : UIControl <UIGestureRecognizerDelegate>
+@property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) UILabel *subLabel;
+@property (nonatomic, strong) UILabel *checkLabel;
+@property (nonatomic, copy) void (^onDelete)(OPFileRow *row);
+@property (nonatomic, copy) void (^onWillOpen)(OPFileRow *row);
+@property (nonatomic, assign) BOOL swipeOpen;
+@property (nonatomic, assign) BOOL swipeEnabled;
+@property (nonatomic, assign) BOOL selectionCircleStyle;
+- (void)setSelectedState:(BOOL)selected;
+- (void)setSelectionCircleStyle:(BOOL)circle;
+- (void)closeSwipeAnimated:(BOOL)animated;
+- (void)openSwipeForPreview;
+@end
+
+static const CGFloat kOPDeleteWidth = 88.0;
+
+@implementation OPFileRow
+{
+    UIView   *_content;
+    UIButton *_deleteButton;
+    CGFloat   _offset;
+    CGFloat   _panStart;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame
+{
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+    self.translatesAutoresizingMaskIntoConstraints = NO;
+    self.clipsToBounds = YES;
+    self.backgroundColor = [UIColor clearColor];
+
+    _deleteButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    _deleteButton.translatesAutoresizingMaskIntoConstraints = NO;
+    _deleteButton.backgroundColor = OPRedColor();
+    [_deleteButton setTitle:T(@"删除") forState:UIControlStateNormal];
+    [_deleteButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    _deleteButton.titleLabel.font = OPFont(UIFontTextStyleBody, UIFontWeightSemibold);
+    _deleteButton.clipsToBounds = YES;
+    _deleteButton.hidden = YES;   /* 关闭状态下不参与命中测试 */
+    [_deleteButton addTarget:self action:@selector(deleteTapped)
+            forControlEvents:UIControlEventTouchUpInside];
+    [self addSubview:_deleteButton];
+
+    _content = [[UIView alloc] init];
+    _content.translatesAutoresizingMaskIntoConstraints = NO;
+    _content.backgroundColor = OPCardBG();
+    _content.userInteractionEnabled = NO;   /* 触摸要落回 UIControl，否则点行没反应 */
+    [self addSubview:_content];
+
+    _titleLabel = OPLabel(@"", OPFont(UIFontTextStyleBody, UIFontWeightSemibold), OPLabelColor());
+    _subLabel = OPLabel(@"", OPFont(UIFontTextStyleCaption1, UIFontWeightRegular), OPSecondaryLabelColor());
+    _checkLabel = OPLabel(@"", OPFont(UIFontTextStyleBody, UIFontWeightBold), OPAccentColor());
+    _checkLabel.textAlignment = NSTextAlignmentRight;
+    [_checkLabel setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+
+    UIStackView *text = [[UIStackView alloc] initWithArrangedSubviews:@[_titleLabel, _subLabel]];
+    text.axis = UILayoutConstraintAxisVertical;
+    text.spacing = 2.0;
+    text.translatesAutoresizingMaskIntoConstraints = NO;
+
+    [_content addSubview:text];
+    [_content addSubview:_checkLabel];
+    _checkLabel.translatesAutoresizingMaskIntoConstraints = NO;
+
+    [NSLayoutConstraint activateConstraints:@[
+        [_content.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
+        [_content.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
+        [_content.topAnchor constraintEqualToAnchor:self.topAnchor],
+        [_content.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
+
+        [_deleteButton.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
+        [_deleteButton.topAnchor constraintEqualToAnchor:self.topAnchor],
+        [_deleteButton.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
+        [_deleteButton.widthAnchor constraintEqualToConstant:kOPDeleteWidth],
+
+        [text.leadingAnchor constraintEqualToAnchor:_content.leadingAnchor],
+        [text.topAnchor constraintEqualToAnchor:_content.topAnchor constant:12],
+        [text.bottomAnchor constraintEqualToAnchor:_content.bottomAnchor constant:-12],
+        [text.trailingAnchor constraintLessThanOrEqualToAnchor:_checkLabel.leadingAnchor constant:-8],
+        [_checkLabel.trailingAnchor constraintEqualToAnchor:_content.trailingAnchor],
+        [_checkLabel.centerYAnchor constraintEqualToAnchor:_content.centerYAnchor],
+        [self.heightAnchor constraintGreaterThanOrEqualToConstant:56],
+    ]];
+
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self
+                                                                        action:@selector(handlePan:)];
+    pan.delegate = self;
+    [self addGestureRecognizer:pan];
+
+    self.swipeEnabled = YES;
+    self.isAccessibilityElement = YES;
+    self.accessibilityTraits = UIAccessibilityTraitButton;
+    UIAccessibilityCustomAction *remove =
+        [[UIAccessibilityCustomAction alloc] initWithName:T(@"删除")
+                                                  target:self
+                                                selector:@selector(accessibilityDelete)];
+    self.accessibilityCustomActions = @[remove];
+    return self;
+}
+
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer
+{
+    if ([gestureRecognizer isKindOfClass:[UIPanGestureRecognizer class]]) {
+        if (!self.swipeEnabled) return NO;
+        CGPoint v = [(UIPanGestureRecognizer *)gestureRecognizer velocityInView:self];
+        return fabs(v.x) > fabs(v.y);
+    }
+    return YES;
+}
+
+- (void)handlePan:(UIPanGestureRecognizer *)gesture
+{
+    switch (gesture.state) {
+        case UIGestureRecognizerStateBegan:
+            _panStart = _offset;
+            _deleteButton.hidden = NO;      /* 跟着手指一起出来，不要等松手才出现 */
+            [self cancelTrackingWithEvent:nil];
+            if (self.onWillOpen) self.onWillOpen(self);
+            break;
+        case UIGestureRecognizerStateChanged: {
+            CGFloat dx = [gesture translationInView:self].x;
+            CGFloat off = _panStart - dx;
+            off = MAX(0.0, MIN(kOPDeleteWidth, off));
+            _offset = off;
+            _content.transform = CGAffineTransformMakeTranslation(-off, 0);
+            break;
+        }
+        default: {
+            CGFloat vx = [gesture velocityInView:self].x;
+            BOOL open = (_offset > kOPDeleteWidth * 0.5) || (vx < -300.0);
+            [self setOpen:open animated:YES];
+            break;
+        }
+    }
+}
+
+- (void)setOpen:(BOOL)open animated:(BOOL)animated
+{
+    self.swipeOpen = open;
+    _offset = open ? kOPDeleteWidth : 0.0;
+    if (open) _deleteButton.hidden = NO;
+    void (^apply)(void) = ^{
+        self->_content.transform = CGAffineTransformMakeTranslation(-self->_offset, 0);
+    };
+    void (^done)(BOOL) = ^(BOOL finished) {
+        if (!open) self->_deleteButton.hidden = YES;
+    };
+    if (animated) {
+        [UIView animateWithDuration:0.24 delay:0
+                            options:UIViewAnimationOptionCurveEaseOut
+                         animations:apply completion:done];
+    } else {
+        apply();
+        done(YES);
+    }
+}
+
+- (void)openSwipeForPreview
+{
+    [self setOpen:YES animated:NO];
+}
+
+- (void)closeSwipeAnimated:(BOOL)animated
+{
+    if (!self.swipeOpen && _offset == 0.0) return;
+    [self setOpen:NO animated:animated];
+}
+
+- (void)deleteTapped
+{
+    [self setOpen:NO animated:NO];
+    if (self.onDelete) self.onDelete(self);
+}
+
+- (BOOL)accessibilityDelete
+{
+    if (self.onDelete) self.onDelete(self);
+    return YES;
+}
+
+- (void)setSelectedState:(BOOL)selected
+{
+    self.checkLabel.text = selected ? @"✓" : (self.selectionCircleStyle ? @"○" : @"");
+    self.checkLabel.textColor = selected ? OPAccentColor() : OPSecondaryLabelColor();
+    self.checkLabel.hidden = (!selected && !self.selectionCircleStyle);
+}
+
+- (void)setSelectionCircleStyle:(BOOL)circle
+{
+    _selectionCircleStyle = circle;   /* 直接写 ivar，避免 setter 递归 */
+    if (!circle) self.checkLabel.hidden = YES;
+}
+@end
+
+/* ------------------------------------------------------------------ */
+/* Main view controller                                                */
+/* ------------------------------------------------------------------ */
+
+/* 设置行：左标题、右值、最右 › */
+@interface OPSettingRow : UIControl
+@property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) UILabel *valueLabel;
+@property (nonatomic, strong) UILabel *chevronLabel;
+@end
+
+@implementation OPSettingRow
+- (instancetype)initWithFrame:(CGRect)frame
+{
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+    self.translatesAutoresizingMaskIntoConstraints = NO;
+
+    _titleLabel = OPLabel(@"", OPFont(UIFontTextStyleBody, UIFontWeightRegular), OPLabelColor());
+    _valueLabel = OPLabel(@"", OPFont(UIFontTextStyleSubheadline, UIFontWeightRegular), OPSecondaryLabelColor());
+    _valueLabel.textAlignment = NSTextAlignmentRight;
+    _valueLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    _chevronLabel = OPLabel(@"›", OPFont(UIFontTextStyleBody, UIFontWeightRegular), OPSecondaryLabelColor());
+    [_titleLabel setContentHuggingPriority:UILayoutPriorityDefaultHigh forAxis:UILayoutConstraintAxisHorizontal];
+    [_chevronLabel setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+
+    [self addSubview:_titleLabel];
+    [self addSubview:_valueLabel];
+    [self addSubview:_chevronLabel];
+    _valueLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    _chevronLabel.translatesAutoresizingMaskIntoConstraints = NO;
+
+    [NSLayoutConstraint activateConstraints:@[
+        [_titleLabel.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
+        [_titleLabel.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+        [_valueLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:_titleLabel.trailingAnchor constant:12],
+        [_valueLabel.trailingAnchor constraintEqualToAnchor:_chevronLabel.leadingAnchor constant:-8],
+        [_valueLabel.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+        [_chevronLabel.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
+        [_chevronLabel.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+        [self.heightAnchor constraintGreaterThanOrEqualToConstant:44],
+    ]];
+    return self;
+}
+- (void)setHighlighted:(BOOL)highlighted
+{
+    [super setHighlighted:highlighted];
+    self.alpha = highlighted ? 0.5 : 1.0;
+}
+@end
+
+/* 虚线投放区：点一下选 IPA */
+@interface OPDropZone : UIControl
+@property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) UILabel *hintLabel;
+@end
+
+@implementation OPDropZone
+{
+    CAShapeLayer *_dashLayer;
+}
+- (instancetype)initWithFrame:(CGRect)frame
+{
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+    self.translatesAutoresizingMaskIntoConstraints = NO;
+
+    _titleLabel = OPLabel(@"从「文件」选择 IPA", OPFont(UIFontTextStyleSubheadline, UIFontWeightSemibold),
+                          OPAccentColor());
+    _titleLabel.textAlignment = NSTextAlignmentCenter;
+    _hintLabel = OPLabel(@"也可以把 .ipa 放进「文件」App 里本应用的文件夹", OPFont(UIFontTextStyleCaption1, UIFontWeightRegular),
+                         OPSecondaryLabelColor());
+    _hintLabel.textAlignment = NSTextAlignmentCenter;
+
+    UIStackView *v = [[UIStackView alloc] initWithArrangedSubviews:@[_titleLabel, _hintLabel]];
+    v.axis = UILayoutConstraintAxisVertical;
+    v.spacing = 4.0;
+    v.userInteractionEnabled = NO;
+    v.translatesAutoresizingMaskIntoConstraints = NO;
+    [self addSubview:v];
+    [NSLayoutConstraint activateConstraints:@[
+        [v.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
+        [v.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+        [v.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.leadingAnchor constant:12],
+        [v.trailingAnchor constraintLessThanOrEqualToAnchor:self.trailingAnchor constant:-12],
+        [self.heightAnchor constraintGreaterThanOrEqualToConstant:92],
+    ]];
+
+    _dashLayer = [CAShapeLayer layer];
+    _dashLayer.strokeColor = [OPAccentColor() colorWithAlphaComponent:0.45].CGColor;
+    _dashLayer.fillColor = [OPAccentColor() colorWithAlphaComponent:0.05].CGColor;
+    _dashLayer.lineWidth = 1.2;
+    _dashLayer.lineDashPattern = @[@5, @4];
+    [self.layer addSublayer:_dashLayer];
+    return self;
+}
+- (void)layoutSubviews
+{
+    [super layoutSubviews];
+    _dashLayer.frame = self.bounds;
+    UIBezierPath *p = [UIBezierPath bezierPathWithRoundedRect:self.bounds cornerRadius:12.0];
+    _dashLayer.path = p.CGPath;
+}
+- (void)traitCollectionDidChange:(UITraitCollection *)previous
+{
+    [super traitCollectionDidChange:previous];
+    _dashLayer.strokeColor = [OPAccentColor() colorWithAlphaComponent:0.45].CGColor;
+    _dashLayer.fillColor = [OPAccentColor() colorWithAlphaComponent:0.05].CGColor;
+}
+@end
+
+/* 鸣谢里的可点行                                                       */
+/* ------------------------------------------------------------------ */
+
+@interface OPLinkRow : UIControl
+@property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) UILabel *chevronLabel;
+@end
+
+@interface OPViewController : UIViewController <OPEngineDelegate, UIDocumentPickerDelegate>
+@end
+
+@interface OPViewController ()
+@property (nonatomic, strong) UIScrollView *scroll;
+@property (nonatomic, strong) UIStackView *stack;
+@property (nonatomic, strong) UIStackView *fileList;
+@property (nonatomic, strong) UILabel *emptyLabel;
+@property (nonatomic, strong) UILabel *statusLabel;
+@property (nonatomic, strong) UIProgressView *progress;
+@property (nonatomic, strong) UITextView *logView;
+@property (nonatomic, strong) UIButton *startButton;
+@property (nonatomic, strong) UIButton *shareButton;
+@property (nonatomic, strong) UILabel *shareHint;
+@property (nonatomic, strong) OPDropZone *dropZone;
+@property (nonatomic, strong) OPSettingRow *bundleIDRow;
+@property (nonatomic, strong) UISegmentedControl *modeControl;
+@property (nonatomic, strong) UILabel *modeHint;
+@property (nonatomic, strong) NSArray<NSString *> *files;
+@property (nonatomic, strong) NSString *selectedPath;
+@property (nonatomic, strong) NSString *lastOutput;
+@property (nonatomic, strong) NSMutableString *logText;
+@property (nonatomic, assign) BOOL busy;
+@property (nonatomic, strong) NSMutableArray<OPFileRow *> *rows;
+@property (nonatomic, strong) NSArray<NSString *> *demoFiles;
+@property (nonatomic, weak) OPFileRow *openRow;
+@property (nonatomic, copy) NSString *pendingImport;
+@property (nonatomic, assign) BOOL selecting;
+@property (nonatomic, assign) BOOL batchRunning;
+@property (nonatomic, assign) int lastProgressBucket;
+@property (nonatomic, strong) NSMutableSet<NSString *> *selection;
+@property (nonatomic, strong) UIBarButtonItem *selectItem;
+@property (nonatomic, strong) UIBarButtonItem *selectImageItem;
+@property (nonatomic, strong) UIBarButtonItem *selectDoneItem;
+@property (nonatomic, strong) UIBarButtonItem *refreshItem;
+@property (nonatomic, strong) UIView *batchBar;
+@property (nonatomic, strong) UILabel *batchLabel;
+@property (nonatomic, strong) UIButton *batchProcessButton;
+@property (nonatomic, strong) UIButton *batchDeleteButton;
+@property (nonatomic, strong) UISwitch *debugSwitch;
+@property (nonatomic, strong) OPLinkRow *debugShareButton;
+@property (nonatomic, strong) UIView *headerBox;
+@property (nonatomic, strong) UIView *importCard;
+@property (nonatomic, strong) UIView *actionCard;
+@property (nonatomic, strong) UIView *logCard;
+@property (nonatomic, strong) UIView *debugCard;
+@property (nonatomic, strong) UIView *creditsCard;
+@property (nonatomic, strong) OPSettingRow *logHeader;
+@property (nonatomic, strong) NSLayoutConstraint *logHeightConstraint;
+@property (nonatomic, assign) BOOL logExpanded;
+@property (nonatomic, assign) NSUInteger logCount;
+@property (nonatomic, strong) NSLayoutConstraint *maxWidthConstraint;
+@property (nonatomic, copy) NSString *customBundleID;
+@end
+
+/* ------------------------------------------------------------------ */
+
+@implementation OPLinkRow
+
+- (instancetype)initWithFrame:(CGRect)frame
+{
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+    self.translatesAutoresizingMaskIntoConstraints = NO;
+
+    _titleLabel = OPLabel(@"", OPFont(UIFontTextStyleSubheadline, UIFontWeightRegular), OPAccentColor());
+    _chevronLabel = OPLabel(@"›", OPFont(UIFontTextStyleBody, UIFontWeightRegular), OPSecondaryLabelColor());
+    _chevronLabel.textAlignment = NSTextAlignmentRight;
+    [_chevronLabel setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+
+    [self addSubview:_titleLabel];
+    [self addSubview:_chevronLabel];
+    _chevronLabel.translatesAutoresizingMaskIntoConstraints = NO;
+
+    [NSLayoutConstraint activateConstraints:@[
+        [_titleLabel.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
+        [_titleLabel.topAnchor constraintEqualToAnchor:self.topAnchor constant:10],
+        [_titleLabel.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-10],
+        [_titleLabel.trailingAnchor constraintLessThanOrEqualToAnchor:_chevronLabel.leadingAnchor constant:-8],
+        [_chevronLabel.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
+        [_chevronLabel.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+        [self.heightAnchor constraintGreaterThanOrEqualToConstant:44],
+    ]];
+    return self;
+}
+
+- (void)setHighlighted:(BOOL)highlighted
+{
+    [super setHighlighted:highlighted];
+    self.alpha = highlighted ? 0.5 : 1.0;
+}
+
+@end
+
+@implementation OPViewController
+
+- (void)viewDidLoad
+{
+    [super viewDidLoad];
+    self.title = @"OreUI Patcher";
+    self.view.backgroundColor = OPGroupedBG();
+    self.logText = [NSMutableString string];
+    self.customBundleID = [[NSUserDefaults standardUserDefaults] stringForKey:@"OPBundleID"];
+    self.rows = [NSMutableArray array];
+    self.selection = [NSMutableSet set];
+
+    if (@available(iOS 11.0, *)) self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeAlways;
+    UIBarButtonItem *refresh =
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh
+                                                       target:self
+                                                       action:@selector(rescan)];
+    self.refreshItem = refresh;
+    self.selectItem = [[UIBarButtonItem alloc] initWithTitle:T(@"选择")
+                                                       style:UIBarButtonItemStylePlain
+                                                      target:self
+                                                      action:@selector(toggleSelecting)];
+    self.selectDoneItem = [[UIBarButtonItem alloc] initWithTitle:T(@"取消")
+                                                           style:UIBarButtonItemStylePlain
+                                                          target:self
+                                                          action:@selector(toggleSelecting)];
+    if (@available(iOS 13.0, *)) {
+        UIImage *icon = [UIImage systemImageNamed:@"checkmark.circle"];
+        if (icon) {
+            self.selectImageItem = [[UIBarButtonItem alloc] initWithImage:icon
+                                                                   style:UIBarButtonItemStylePlain
+                                                                  target:self
+                                                                  action:@selector(toggleSelecting)];
+            self.selectImageItem.accessibilityLabel = T(@"选择");
+        }
+    }
+    self.navigationItem.rightBarButtonItems = @[refresh, self.selecting ? self.selectDoneItem : self.selectItem];
+    self.navigationItem.leftBarButtonItem =
+        [[UIBarButtonItem alloc] initWithTitle:@"文A" style:UIBarButtonItemStylePlain
+                                        target:self action:@selector(languageTapped)];
+
+    self.scroll = [[UIScrollView alloc] init];
+    self.scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    self.scroll.alwaysBounceVertical = YES;
+    if (@available(iOS 11.0, *)) self.scroll.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentAutomatic;
+    [self.view addSubview:self.scroll];
+
+    self.stack = [[UIStackView alloc] init];
+    self.stack.axis = UILayoutConstraintAxisVertical;
+    self.stack.spacing = 16.0;
+    self.stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.scroll addSubview:self.stack];
+
+    self.maxWidthConstraint = [self.stack.widthAnchor constraintLessThanOrEqualToConstant:660.0];
+    UILayoutGuide *content = self.scroll.contentLayoutGuide;
+    NSLayoutConstraint *w1 = [self.stack.widthAnchor constraintEqualToAnchor:content.widthAnchor constant:-32.0];
+    w1.priority = 999;
+    [NSLayoutConstraint activateConstraints:@[
+        [self.scroll.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [self.scroll.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [self.scroll.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [self.scroll.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+
+        [content.widthAnchor constraintEqualToAnchor:self.scroll.frameLayoutGuide.widthAnchor],
+        [self.stack.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
+        w1,
+        self.maxWidthConstraint,
+        [self.stack.topAnchor constraintEqualToAnchor:content.topAnchor constant:16.0],
+        [self.stack.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-28.0],
+    ]];
+
+    self.headerBox = [self buildHeader];
+    self.importCard = [self buildImportCard];
+    self.actionCard = [self buildActionCard];
+    self.logCard = [self buildLogCard];
+    self.debugCard = [self buildDebugCard];
+    self.creditsCard = [self buildCreditsCard];
+    [self buildBatchBar];
+    [self layoutSections];
+
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(importedFile:)
+                                                 name:@"OPImportedFile"
+                                               object:nil];
+    [self updateSelectItemAppearance];
+    [self rescan];
+    if ([[NSUserDefaults standardUserDefaults] boolForKey:@"OPDebugEnabled"]) {
+        gOPDebugOn = YES;
+        OPDebugSys(@"App 启动 · 可见文件 %lu 个 · 进程 %.0f MB", (unsigned long)self.files.count, OPResidentMB());
+    }
+}
+
+- (void)viewDidLayoutSubviews
+{
+    [super viewDidLayoutSubviews];
+    [self updateScrollInsets];
+}
+
+/* 折叠屏 / iPad 分屏：宽度类变化时重排（展开=regular 两列，折叠=compact 单列） */
+- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection
+{
+    [super traitCollectionDidChange:previousTraitCollection];
+    if (@available(iOS 10.0, *)) {
+        if (previousTraitCollection &&
+            previousTraitCollection.horizontalSizeClass != self.traitCollection.horizontalSizeClass) {
+            [self layoutSections];
+        }
+    }
+}
+
+- (void)viewWillTransitionToSize:(CGSize)size
+       withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator
+{
+    [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+    [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+        [self layoutSections];
+        [self updateScrollInsets];
+    } completion:nil];
+}
+
+- (void)layoutSections
+{
+    if (!self.stack) return;
+    BOOL wide = (self.traitCollection.horizontalSizeClass == UIUserInterfaceSizeClassRegular) ||
+                CGRectGetWidth(self.view.bounds) >= 700.0;
+
+    for (UIView *v in [self.stack.arrangedSubviews copy]) {
+        [self.stack removeArrangedSubview:v];
+        [v removeFromSuperview];
+    }
+
+    if (self.headerBox) [self.stack addArrangedSubview:self.headerBox];
+
+    NSArray<UIView *> *left = @[self.importCard, self.actionCard];
+    NSArray<UIView *> *right = @[self.logCard, self.debugCard, self.creditsCard];
+
+    if (wide) {
+        UIStackView *l = [[UIStackView alloc] initWithArrangedSubviews:left];
+        l.axis = UILayoutConstraintAxisVertical;
+        l.spacing = 16.0;
+        UIStackView *r = [[UIStackView alloc] initWithArrangedSubviews:right];
+        r.axis = UILayoutConstraintAxisVertical;
+        r.spacing = 16.0;
+        UIStackView *cols = [[UIStackView alloc] initWithArrangedSubviews:@[l, r]];
+        cols.axis = UILayoutConstraintAxisHorizontal;
+        cols.spacing = 16.0;
+        cols.distribution = UIStackViewDistributionFillEqually;
+        cols.alignment = UIStackViewAlignmentTop;
+        [self.stack addArrangedSubview:cols];
+    } else {
+        for (UIView *v in left) [self.stack addArrangedSubview:v];
+        for (UIView *v in right) [self.stack addArrangedSubview:v];
+    }
+
+    self.maxWidthConstraint.constant = wide ? 1000.0 : 660.0;
+
+    for (UIView *v in self.stack.arrangedSubviews) {
+        v.translatesAutoresizingMaskIntoConstraints = NO;
+    }
+}
+
+- (void)updateScrollInsets
+{
+    if (!self.scroll) return;
+    CGFloat bottom = 0;
+    if (@available(iOS 11.0, *)) bottom = self.view.safeAreaInsets.bottom;
+    if (self.batchBar && !self.batchBar.hidden) {
+        [self.batchBar layoutIfNeeded];
+        bottom += CGRectGetHeight(self.batchBar.bounds);
+    }
+    UIEdgeInsets inset = UIEdgeInsetsMake(0, 0, bottom, 0);
+    if (!UIEdgeInsetsEqualToEdgeInsets(self.scroll.contentInset, inset)) {
+        self.scroll.contentInset = inset;
+    }
+    self.scroll.scrollIndicatorInsets = inset;
+}
+
+/* ---- sections ---- */
+
+- (UIView *)buildHeader
+{
+    UILabel *sub = OPLabel(@"把你自己砸壳的 Minecraft IPA 处理成旧版 JSON UI 的版本。全程离线，在本机完成。",
+                           OPFont(UIFontTextStyleSubheadline, UIFontWeightRegular), OPSecondaryLabelColor());
+    UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:@[sub]];
+    box.axis = UILayoutConstraintAxisVertical;
+    box.spacing = 6.0;
+    box.layoutMargins = UIEdgeInsetsMake(0, 4, 0, 4);
+    box.layoutMarginsRelativeArrangement = YES;
+    return box;
+}
+
+- (UIView *)buildImportCard
+{
+    UILabel *head = OPLabel(@"1 · 导入 IPA", OPFont(UIFontTextStyleHeadline, UIFontWeightSemibold), OPLabelColor());
+
+    self.dropZone = [[OPDropZone alloc] initWithFrame:CGRectZero];
+    [self.dropZone addTarget:self action:@selector(pickTapped)
+            forControlEvents:UIControlEventTouchUpInside];
+
+    self.fileList = [[UIStackView alloc] init];
+    self.fileList.axis = UILayoutConstraintAxisVertical;
+    self.fileList.spacing = 0.0;
+
+    self.emptyLabel = OPLabel(@"还没有 IPA，点上面的区域选一个吧。",
+                              OPFont(UIFontTextStyleFootnote, UIFontWeightRegular),
+                              OPSecondaryLabelColor());
+    [self.fileList addArrangedSubview:self.emptyLabel];
+
+    UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:@[head, self.dropZone, self.fileList]];
+    box.axis = UILayoutConstraintAxisVertical;
+    box.spacing = 12.0;
+    return OPCard(box);
+}
+
+- (UIView *)buildActionCard
+{
+    UILabel *head = OPLabel(@"2 · 处理", OPFont(UIFontTextStyleHeadline, UIFontWeightSemibold), OPLabelColor());
+
+    self.modeControl = [[UISegmentedControl alloc] initWithItems:@[T(@"仅去 OreUI"), T(@"去 OreUI + 注入")]];
+    self.modeControl.translatesAutoresizingMaskIntoConstraints = NO;
+    self.modeControl.selectedSegmentIndex = 0;
+    if (@available(iOS 13.0, *)) {
+        self.modeControl.selectedSegmentTintColor = OPCardBG();
+    }
+    [self.modeControl addTarget:self action:@selector(modeChanged) forControlEvents:UIControlEventValueChanged];
+
+    self.modeHint = OPLabel(@"", OPFont(UIFontTextStyleCaption1, UIFontWeightRegular), OPSecondaryLabelColor());
+
+    self.bundleIDRow = [[OPSettingRow alloc] initWithFrame:CGRectZero];
+    self.bundleIDRow.titleLabel.text = T(@"包名");
+    [self.bundleIDRow addTarget:self action:@selector(bundleIDTapped)
+               forControlEvents:UIControlEventTouchUpInside];
+
+    self.startButton = [self filledButton:@"开始处理" action:@selector(startTapped)];
+    self.shareButton = [self borderedButton:@"用其他 App 打开" action:@selector(shareTapped)];
+    self.shareHint = OPLabel(@"发给 TrollStore、签名工具，或存到「文件」", OPFont(UIFontTextStyleCaption1, UIFontWeightRegular),
+                             OPSecondaryLabelColor());
+    self.shareHint.hidden = YES;
+    self.shareButton.hidden = YES;
+
+    self.progress = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
+    self.progress.translatesAutoresizingMaskIntoConstraints = NO;
+    self.progress.progress = 0.0;
+    self.progress.progressTintColor = OPAccentColor();
+    self.progress.trackTintColor = [UIColor colorWithWhite:0.90f alpha:1.0f];
+    self.progress.layer.cornerRadius = 3.0;
+    self.progress.clipsToBounds = YES;
+    self.progress.hidden = YES;
+    [self.progress.heightAnchor constraintEqualToConstant:6.0].active = YES;
+
+    self.statusLabel = OPLabel(@"还没有 IPA，先在上面选一个。", OPFont(UIFontTextStyleFootnote, UIFontWeightRegular),
+                               OPSecondaryLabelColor());
+
+    UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:
+                        @[head, self.modeControl, self.modeHint, [self hairline], self.bundleIDRow,
+                          self.startButton, self.progress, self.statusLabel, self.shareButton, self.shareHint]];
+    box.axis = UILayoutConstraintAxisVertical;
+    box.spacing = 12.0;
+    [self updateModeHint];
+    [self updateBundleIDButton];
+    return OPCard(box);
+}
+
+- (void)updateBundleIDButton
+{
+    self.bundleIDRow.valueLabel.text = self.customBundleID.length
+        ? self.customBundleID
+        : T(@"原包名");
+}
+
+- (NSArray<NSString *> *)bundleIDHistory
+{
+    NSArray *saved = [[NSUserDefaults standardUserDefaults] arrayForKey:@"OPBundleIDHistory"];
+    return [saved isKindOfClass:[NSArray class]] ? saved : @[];
+}
+
+- (void)applyBundleID:(NSString *)value remember:(BOOL)remember
+{
+    self.customBundleID = value.length ? value : nil;
+    [[NSUserDefaults standardUserDefaults] setObject:(value ?: @"") forKey:@"OPBundleID"];
+    if (remember && value.length) {
+        NSMutableArray *history = [[self bundleIDHistory] mutableCopy];
+        [history removeObject:value];
+        [history insertObject:value atIndex:0];
+        while (history.count > 5) [history removeLastObject];
+        [[NSUserDefaults standardUserDefaults] setObject:history forKey:@"OPBundleIDHistory"];
+    }
+    [self updateBundleIDButton];
+    OPDebug(@"包名 -> %@", value.length ? value : @"(原包名)");
+}
+
+- (void)bundleIDTapped
+{
+    NSArray<NSString *> *history = [self bundleIDHistory];
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:T(@"包名")
+                         message:T(@"换一个包名就能和原版 Minecraft 共存，常用的会记在这里")
+                  preferredStyle:UIAlertControllerStyleActionSheet];
+
+    __weak typeof(self) weakSelf = self;
+    NSString *originalTitle = self.customBundleID.length ? T(@"使用原包名")
+                                                         : [T(@"使用原包名") stringByAppendingString:@"  ✓"];
+    [sheet addAction:[UIAlertAction actionWithTitle:originalTitle style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+        [weakSelf applyBundleID:nil remember:NO];
+    }]];
+
+    for (NSString *bid in history) {
+        BOOL current = [bid isEqualToString:self.customBundleID ?: @""];
+        NSString *title = current ? [bid stringByAppendingString:@"  ✓"] : bid;
+        [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault
+                                              handler:^(UIAlertAction *action) {
+            [weakSelf applyBundleID:bid remember:NO];
+        }]];
+    }
+
+    [sheet addAction:[UIAlertAction actionWithTitle:T(@"自定义…") style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction *action) {
+        [weakSelf editCustomBundleID];
+    }]];
+
+    if (history.count) {
+        [sheet addAction:[UIAlertAction actionWithTitle:T(@"清除常用包名")
+                                                  style:UIAlertActionStyleDestructive
+                                                handler:^(UIAlertAction *action) {
+            [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"OPBundleIDHistory"];
+            [weakSelf appendLog:T(@"已清除常用包名")];
+        }]];
+    }
+
+    [sheet addAction:[UIAlertAction actionWithTitle:T(@"取消") style:UIAlertActionStyleCancel handler:nil]];
+    if (sheet.popoverPresentationController) {
+        sheet.popoverPresentationController.sourceView = self.bundleIDRow;
+        sheet.popoverPresentationController.sourceRect = self.bundleIDRow.bounds;
+    }
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)editCustomBundleID
+{
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:T(@"自定义包名")
+                                                               message:T(@"留空 = 使用原包名。改掉之后可以和原版 Minecraft 共存（两个图标）。")
+                                                        preferredStyle:UIAlertControllerStyleAlert];
+    [a addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.text = self.customBundleID ?: @"";
+        tf.placeholder = @"com.mojang.minecraftpe";
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        tf.autocorrectionType = UITextAutocorrectionTypeNo;
+        tf.keyboardType = UIKeyboardTypeURL;
+        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    [a addAction:[UIAlertAction actionWithTitle:T(@"取消") style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [a addAction:[UIAlertAction actionWithTitle:T(@"好") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        NSString *raw = a.textFields.firstObject.text ?: @"";
+        NSString *value = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (value.length > 0 && ![value containsString:@"."]) {
+            [weakSelf presentError:T(@"包名要像 com.example.minecraft 这样，至少包含一个点")];
+            return;
+        }
+        [weakSelf applyBundleID:(value.length ? value : nil) remember:(value.length > 0)];
+    }]];
+    [self presentViewController:a animated:YES completion:nil];
+}
+
+- (void)modeChanged
+{
+    [[NSUserDefaults standardUserDefaults] setInteger:self.modeControl.selectedSegmentIndex
+                                               forKey:@"OPLastMode"];
+    [self updateModeHint];
+    OPDebug(@"切换模式 -> %ld", (long)self.modeControl.selectedSegmentIndex);
+}
+
+- (void)updateModeHint
+{
+    BOOL inject = (self.modeControl.selectedSegmentIndex == OPInjectModeIndex);
+    self.modeHint.text = inject
+        ? T(@"注入 3 个 dylib：HyniSign 让重签后的版本也能登录 Xbox 账号（已在未越狱设备实测），HyniSwizzleFPS 解锁帧率。产物未签名，需要重签。")
+        : T(@"只改 8 字节，不注入任何文件。产物未签名，越狱设备可用 TrollStore 装，未越狱设备需要重签。");
+}
+
+- (UIView *)buildLogCard
+{
+    self.logHeader = [[OPSettingRow alloc] initWithFrame:CGRectZero];
+    self.logHeader.titleLabel.text = T(@"3 · 日志");
+    self.logHeader.titleLabel.font = OPFont(UIFontTextStyleHeadline, UIFontWeightSemibold);
+    self.logHeader.valueLabel.text = T(@"暂无日志");
+    self.logHeader.chevronLabel.text = @"▸";
+    [self.logHeader addTarget:self action:@selector(toggleLog) forControlEvents:UIControlEventTouchUpInside];
+
+    self.logView = [[UITextView alloc] init];
+    self.logView.translatesAutoresizingMaskIntoConstraints = NO;
+    self.logView.editable = NO;
+    self.logView.selectable = YES;
+    self.logView.showsVerticalScrollIndicator = YES;
+    self.logView.backgroundColor = [UIColor clearColor];
+    self.logView.textColor = OPSecondaryLabelColor();
+    self.logView.font = OPmonoFont(12.0);
+    self.logView.textContainerInset = UIEdgeInsetsZero;
+    self.logView.scrollEnabled = YES;
+    self.logView.hidden = YES;
+
+    self.logHeightConstraint = [self.logView.heightAnchor constraintEqualToConstant:0.0];
+    self.logHeightConstraint.active = YES;
+
+    UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:@[self.logHeader, self.logView]];
+    box.axis = UILayoutConstraintAxisVertical;
+    box.spacing = 8.0;
+    return OPCard(box);
+}
+
+- (void)toggleLog
+{
+    self.logExpanded = !self.logExpanded;
+    [self applyLogStateAnimated:YES];
+}
+
+- (void)applyLogStateAnimated:(BOOL)animated
+{
+    self.logHeightConstraint.constant = self.logExpanded ? 220.0 : 0.0;
+    self.logHeader.chevronLabel.text = self.logExpanded ? @"▾" : @"▸";
+    if (self.logExpanded) self.logHeader.valueLabel.text = nil;
+    void (^apply)(void) = ^{
+        self.logView.hidden = !self.logExpanded;
+        [self.view layoutIfNeeded];
+    };
+    if (animated) {
+        [UIView animateWithDuration:0.22 animations:apply];
+    } else {
+        apply();
+    }
+}
+
+/* ---- buttons ---- */
+
+- (UIButton *)filledButton:(NSString *)title action:(SEL)action
+{
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    b.translatesAutoresizingMaskIntoConstraints = NO;
+    [b setTitle:T(title) forState:UIControlStateNormal];
+    [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    b.titleLabel.font = OPFont(UIFontTextStyleHeadline, UIFontWeightSemibold);
+    b.backgroundColor = OPAccentColor();
+    b.layer.cornerRadius = 12.0;
+    if (@available(iOS 13.0, *)) b.layer.cornerCurve = @"continuous";
+    b.contentEdgeInsets = UIEdgeInsetsMake(14, 16, 14, 16);
+    [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    [b.heightAnchor constraintGreaterThanOrEqualToConstant:50].active = YES;
+    return b;
+}
+
+- (UIButton *)borderedButton:(NSString *)title action:(SEL)action
+{
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    b.translatesAutoresizingMaskIntoConstraints = NO;
+    [b setTitle:T(title) forState:UIControlStateNormal];
+    [b setTitleColor:OPAccentColor() forState:UIControlStateNormal];
+    b.titleLabel.font = OPFont(UIFontTextStyleBody, UIFontWeightSemibold);
+    b.layer.cornerRadius = 12.0;
+    b.layer.borderWidth = 1.0;
+    b.layer.borderColor = OPAccentColor().CGColor;
+    b.contentEdgeInsets = UIEdgeInsetsMake(12, 16, 12, 16);
+    [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    return b;
+}
+
+/* ---- scanning ---- */
+
+- (void)rescan
+{
+    if (self.busy) return;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *docs = OPDocumentsPath();
+    NSError *e = nil;
+    if (!docs.length) {
+        self.files = @[];
+        [self updateActionState];
+        return;
+    }
+    NSArray *items = [fm contentsOfDirectoryAtPath:docs error:&e];
+    NSMutableArray *ipas = [NSMutableArray array];
+    for (NSString *name in items) {
+        if ([name.pathExtension.lowercaseString isEqualToString:@"ipa"]) {
+            [ipas addObject:[docs stringByAppendingPathComponent:name]];
+        }
+    }
+    if (self.selection.count) {
+        NSMutableSet *alive = [NSMutableSet set];
+        for (NSString *p in ipas) if ([self.selection containsObject:p]) [alive addObject:p];
+        self.selection = [alive mutableCopy];
+    }
+    [ipas sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        NSDictionary *da = [fm attributesOfItemAtPath:a error:NULL];
+        NSDictionary *db = [fm attributesOfItemAtPath:b error:NULL];
+        return [[db fileModificationDate] compare:[da fileModificationDate]];
+    }];
+    if (self.demoFiles.count) {
+        NSMutableArray *demo = [NSMutableArray array];
+        for (NSString *n in self.demoFiles) [demo addObject:[docs stringByAppendingPathComponent:n]];
+        ipas = demo;
+    }
+    self.files = ipas;
+
+    for (UIView *v in [self.fileList.arrangedSubviews copy]) {
+        [self.fileList removeArrangedSubview:v];
+        [v removeFromSuperview];
+    }
+    [self.rows removeAllObjects];
+
+    if (ipas.count == 0) {
+        self.emptyLabel = OPLabel(@"还没有找到 IPA。\n用「文件」App 把 .ipa 放到本应用的文件夹里。",
+                                  OPFont(UIFontTextStyleSubheadline, UIFontWeightRegular), OPSecondaryLabelColor());
+        [self.fileList addArrangedSubview:self.emptyLabel];
+        self.selectedPath = nil;
+    } else {
+        for (NSString *path in ipas) {
+            OPFileRow *row = [[OPFileRow alloc] initWithFrame:CGRectZero];
+            row.titleLabel.text = path.lastPathComponent;
+            NSDictionary *attrs = [fm attributesOfItemAtPath:path error:NULL];
+            unsigned long long size = [attrs[NSFileSize] unsignedLongLongValue];
+            if (size == 0 && self.demoFiles.count) size = 734003200ULL + 12582912ULL * [self.files indexOfObject:path];
+            BOOL isOut = [path.lastPathComponent containsString:@"_No_oreui"];
+            NSString *sizeText = OPHumanSize(size);
+            if (isOut) {
+                NSMutableAttributedString *sub = [[NSMutableAttributedString alloc]
+                    initWithString:[sizeText stringByAppendingString:@"  "]
+                            attributes:@{NSFontAttributeName: OPFont(UIFontTextStyleCaption1, UIFontWeightRegular),
+                                         NSForegroundColorAttributeName: OPSecondaryLabelColor()}];
+                [sub appendAttributedString:[[NSAttributedString alloc]
+                    initWithString:[NSString stringWithFormat:@" %@ ", T(@"已处理")]
+                            attributes:@{NSFontAttributeName: OPFont(UIFontTextStyleCaption2, UIFontWeightMedium),
+                                         NSForegroundColorAttributeName: OPSecondaryLabelColor(),
+                                         NSBackgroundColorAttributeName: [UIColor colorWithWhite:0.5 alpha:0.14]}]];
+                row.subLabel.attributedText = sub;
+            } else {
+                row.subLabel.text = sizeText;
+            }
+            [row addTarget:self action:@selector(rowTapped:) forControlEvents:UIControlEventTouchUpInside];
+            __weak typeof(self) weakSelf = self;
+            row.onWillOpen = ^(OPFileRow *r) { [weakSelf closeOtherRowsExcept:r]; };
+            row.onDelete = ^(OPFileRow *r) { [weakSelf deleteRow:r]; };
+            row.accessibilityLabel = row.titleLabel.text;
+            [self.fileList addArrangedSubview:row];
+            [self.rows addObject:row];
+            if (path != ipas.lastObject) {
+                UIView *line = [self hairline];
+                line.translatesAutoresizingMaskIntoConstraints = NO;
+                [self.fileList addArrangedSubview:line];
+            }
+            if (self.selectedPath == nil && !isOut) self.selectedPath = path;
+        }
+        [self syncRowsForSelecting];
+    }
+    [self updateActionState];
+    [self updateBatchBar];
+}
+
+- (void)importedFile:(NSNotification *)note
+{
+    NSString *path = note.object;
+    if (![path isKindOfClass:[NSString class]]) return;
+    if (self.busy) { self.pendingImport = path; [self appendLog:OPF(@"已导入 %@", path.lastPathComponent)]; return; }
+    [self rescan];
+    self.selectedPath = path;
+    [self syncSelection];
+    [self updateActionState];
+    [self appendLog:OPF(@"已导入 %@", path.lastPathComponent)];
+}
+
+- (void)closeOtherRowsExcept:(OPFileRow *)row
+{
+    for (OPFileRow *r in self.rows) {
+        if (r != row) [r closeSwipeAnimated:YES];
+    }
+    self.openRow = row;
+}
+
+- (void)deleteRow:(OPFileRow *)row
+{
+    if (self.busy) {
+        [row closeSwipeAnimated:YES];
+        [self presentError:T(@"处理中，先等这一轮结束再删")];
+        return;
+    }
+    NSUInteger idx = [self.rows indexOfObject:row];
+    if (idx == NSNotFound || idx >= self.files.count) return;
+    NSString *path = self.files[idx];
+    NSError *err = nil;
+    if (![[NSFileManager defaultManager] removeItemAtPath:path error:&err]) {
+        [row closeSwipeAnimated:YES];
+        [self presentError:OPF(@"删除失败：%@", err.localizedDescription ?: T(@"未知错误"))];
+        return;
+    }
+    OPDebugUI(@"删除 %@（%.1f MB）", path.lastPathComponent,
+              [[[NSFileManager defaultManager] attributesOfItemAtPath:path error:NULL][NSFileSize] unsignedLongLongValue] / 1048576.0);
+    NSString *docs = OPDocumentsPath();
+    NSString *inboxTwin = [[docs stringByAppendingPathComponent:@"Inbox"]
+                           stringByAppendingPathComponent:path.lastPathComponent];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:inboxTwin]) {
+        [[NSFileManager defaultManager] removeItemAtPath:inboxTwin error:NULL];
+        OPDebugIO(@"删除时一并清理 Inbox：%@", inboxTwin.lastPathComponent);
+    }
+    if ([path isEqualToString:self.selectedPath ?: @""]) self.selectedPath = nil;
+    [self appendLog:OPF(@"已删除 %@", path.lastPathComponent)];
+    self.openRow = nil;
+    [self rescan];
+    [self updateActionState];
+}
+
+- (void)rowTapped:(OPFileRow *)row
+{
+    if (row.swipeOpen) { [row closeSwipeAnimated:YES]; return; }
+    NSUInteger idx = [self.rows indexOfObject:row];
+    if (idx == NSNotFound || idx >= self.files.count) return;
+    NSString *path = self.files[idx];
+    if (self.selecting) {
+        if ([self.selection containsObject:path]) [self.selection removeObject:path];
+        else [self.selection addObject:path];
+        [self syncRowsForSelecting];
+        [self updateBatchBar];
+        return;
+    }
+    self.selectedPath = path;
+    [self syncSelection];
+    [self updateActionState];
+}
+
+- (void)syncSelection
+{
+    for (NSUInteger i = 0; i < self.rows.count; i++) {
+        BOOL sel = (i < self.files.count) && [self.files[i] isEqualToString:self.selectedPath ?: @""];
+        [self.rows[i] setSelectedState:sel];
+    }
+}
+
+- (void)updateActionState
+{
+    self.selectImageItem.enabled = !self.busy;
+    self.selectItem.enabled = !self.busy;
+    if (self.busy) self.progress.hidden = NO;   /* 处理中进度条必须可见 */
+    [self updateBatchBar];
+    BOOL has = (self.selectedPath.length > 0) && !self.busy && !self.selecting;
+    if (!self.busy) {
+        if (self.files.count == 0) {
+            self.statusLabel.text = T(@"还没有 IPA，先在上面选一个。");
+        } else if (!self.selectedPath.length) {
+            self.statusLabel.text = T(@"点一下列表里的 IPA 选中它。");
+        } else if (!self.selecting) {
+            self.statusLabel.text = OPF(@"已选：%@", self.selectedPath.lastPathComponent);
+        }
+    }
+    self.startButton.enabled = has;
+    self.startButton.alpha = has ? 1.0 : 0.4;
+}
+
+/* ---- actions ---- */
+
+- (void)buildBatchBar
+{
+    UIView *bar = [[UIView alloc] init];
+    bar.translatesAutoresizingMaskIntoConstraints = NO;
+    bar.backgroundColor = OPCardBG();
+    bar.hidden = YES;
+    bar.layer.shadowColor = [UIColor blackColor].CGColor;
+    bar.layer.shadowOpacity = 0.10f;
+    bar.layer.shadowRadius = 12.0f;
+    bar.layer.shadowOffset = CGSizeMake(0, -3);
+
+    self.batchLabel = OPLabel(@"", OPFont(UIFontTextStyleSubheadline, UIFontWeightSemibold), OPLabelColor());
+    [self.batchLabel setContentHuggingPriority:UILayoutPriorityDefaultLow
+                                       forAxis:UILayoutConstraintAxisHorizontal];
+    [self.batchLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultHigh
+                                                     forAxis:UILayoutConstraintAxisHorizontal];
+    self.batchProcessButton = [self filledButton:@"处理选中" action:@selector(batchProcessTapped)];
+    self.batchDeleteButton = [self borderedButton:@"删除选中" action:@selector(batchDeleteTapped)];
+    for (UIButton *b in @[self.batchProcessButton, self.batchDeleteButton]) {
+        [b setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+        [b setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    }
+    /* 等按钮进了同一个层级再加等宽约束（否则会抛 “no common ancestor”） */
+
+    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:
+                        @[self.batchLabel, self.batchProcessButton, self.batchDeleteButton]];
+    row.axis = UILayoutConstraintAxisHorizontal;
+    row.spacing = 10.0;
+    row.alignment = UIStackViewAlignmentCenter;
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    [bar addSubview:row];
+    [self.view addSubview:bar];
+    [self.batchProcessButton.widthAnchor constraintEqualToAnchor:self.batchDeleteButton.widthAnchor].active = YES;
+
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [bar.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [bar.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [bar.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
+        [row.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:16],
+        [row.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor constant:-16],
+        [row.topAnchor constraintEqualToAnchor:bar.topAnchor constant:10],
+        [row.bottomAnchor constraintEqualToAnchor:bar.bottomAnchor constant:-10],
+    ]];
+    self.batchBar = bar;
+}
+
+- (void)toggleSelecting
+{
+    if (self.busy) return;
+    self.selecting = !self.selecting;
+    OPDebugUI(@"多选模式 %@", self.selecting ? @"进入" : @"退出");
+    [self updateSelectItemAppearance];
+    if (!self.selecting) [self.selection removeAllObjects];
+    [self syncRowsForSelecting];
+    [self updateBatchBar];
+}
+
+- (void)updateSelectItemAppearance
+{
+    UIBarButtonItem *item = self.selecting ? self.selectDoneItem : self.selectItem;
+    self.navigationItem.rightBarButtonItems = @[self.refreshItem, item];
+}
+
+- (void)syncRowsForSelecting
+{
+    for (NSUInteger i = 0; i < self.rows.count; i++) {
+        OPFileRow *row = self.rows[i];
+        [row closeSwipeAnimated:NO];
+        row.swipeEnabled = !self.selecting;
+        [row setSelectionCircleStyle:self.selecting];
+        if (i < self.files.count) {
+            NSString *path = self.files[i];
+            BOOL on = self.selecting ? [self.selection containsObject:path]
+                                     : [path isEqualToString:self.selectedPath ?: @""];
+            [row setSelectedState:on];
+        }
+    }
+}
+
+- (void)updateBatchBar
+{
+    self.batchBar.hidden = !self.selecting;
+    if (self.selecting) {
+        self.batchLabel.text = OPF(@"已选 %lu 个", (unsigned long)self.selection.count);
+        BOOL has = self.selection.count > 0 && !self.busy;
+        self.batchProcessButton.enabled = has;
+        self.batchDeleteButton.enabled = has;
+        self.batchProcessButton.alpha = has ? 1.0 : 0.4;
+        self.batchDeleteButton.alpha = has ? 1.0 : 0.4;
+    }
+    [self updateScrollInsets];
+}
+
+- (NSArray<NSString *> *)selectedPaths
+{
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSString *path in self.files) {
+        if ([self.selection containsObject:path]) [out addObject:path];
+    }
+    return out;
+}
+
+- (void)batchProcessTapped
+{
+    if (self.busy) return;
+    NSMutableArray *todo = [NSMutableArray array];
+    for (NSString *path in [self selectedPaths]) {
+        if (![path.lastPathComponent containsString:@"_No_oreui"]) [todo addObject:path];
+    }
+    if (todo.count == 0) {
+        [self presentError:T(@"选中的都是处理过的产物，先选原始 IPA")];
+        return;
+    }
+
+    NSArray<NSString *> *dylibs = (self.modeControl.selectedSegmentIndex == OPInjectModeIndex) ? OPDylibPaths() : @[];
+    NSString *bundleID = self.customBundleID;
+
+    self.busy = YES;
+    self.batchRunning = YES;
+    [self updateActionState];
+    [self updateBatchBar];
+    self.progress.hidden = NO;
+    self.progress.progress = 0.0;
+    [self appendLog:OPF(@"批量开始：%lu 个包", (unsigned long)todo.count)];
+    OPDebugUI(@"批量处理开始：%lu 个，注入=%lu，包名=%@", (unsigned long)todo.count,
+              (unsigned long)dylibs.count, bundleID ?: @"(原包名)");
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSUInteger okCount = 0;
+        NSMutableArray<NSArray *> *failures = [NSMutableArray array];
+        for (NSUInteger i = 0; i < todo.count; i++) {
+            NSString *path = todo[i];
+            NSString *name = path.lastPathComponent;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                weakSelf.statusLabel.text = OPF(@"批量处理 %lu/%lu：%@",
+                                                (unsigned long)(i + 1), (unsigned long)todo.count, name);
+                weakSelf.progress.progress = (float)i / (float)todo.count;
+                [weakSelf appendLog:OPF(@"▶︎ %@", name)];
+                OPDebugUI(@"批量 %lu/%lu → %@", (unsigned long)(i + 1), (unsigned long)todo.count, name);
+            });
+            OPEngine *eng = [[OPEngine alloc] init];
+            eng.delegate = weakSelf;
+            NSString *err = nil;
+            NSString *out = [eng patchIPA:path dylibs:dylibs bundleID:bundleID error:&err];
+            if (out) okCount++;
+            else [failures addObject:@[name, err ?: @"?"]];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            weakSelf.batchRunning = NO;
+            weakSelf.busy = NO;
+            weakSelf.progress.progress = 1.0;
+            weakSelf.statusLabel.text = OPF(@"批量完成：成功 %lu，失败 %lu",
+                                            (unsigned long)okCount, (unsigned long)failures.count);
+            for (NSArray *f in failures) [weakSelf appendLog:OPF(@"✗ %@：%@", f[0], f[1])];
+            [weakSelf appendLog:T(@"处理完成 ✓")];
+            [weakSelf toggleSelecting];
+            [weakSelf rescan];
+            [weakSelf updateActionState];
+        });
+    });
+}
+
+- (void)batchDeleteTapped
+{
+    if (self.busy) return;
+    NSArray<NSString *> *paths = [self selectedPaths];
+    if (paths.count == 0) return;
+
+    UIAlertController *a = [UIAlertController
+        alertControllerWithTitle:OPF(@"删除 %lu 个文件？", (unsigned long)paths.count)
+                         message:T(@"会从本应用里删掉选中的 IPA，不可恢复。")
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:T(@"取消") style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [a addAction:[UIAlertAction actionWithTitle:T(@"删除") style:UIAlertActionStyleDestructive
+                                      handler:^(UIAlertAction *action) {
+        NSUInteger removed = 0;
+        NSError *err = nil;
+        NSString *docsDir = OPDocumentsPath();
+        NSString *inboxDir = [docsDir stringByAppendingPathComponent:@"Inbox"];
+        for (NSString *path in paths) {
+            NSString *twin = [inboxDir stringByAppendingPathComponent:path.lastPathComponent];
+            if ([[NSFileManager defaultManager] fileExistsAtPath:twin]) {
+                [[NSFileManager defaultManager] removeItemAtPath:twin error:NULL];
+            }
+            if ([[NSFileManager defaultManager] removeItemAtPath:path error:&err]) {
+                removed++;
+                if ([path isEqualToString:weakSelf.selectedPath ?: @""]) weakSelf.selectedPath = nil;
+            }
+        }
+        [weakSelf appendLog:OPF(@"已删除 %lu 个文件", (unsigned long)removed)];
+        [weakSelf.selection removeAllObjects];
+        [weakSelf toggleSelecting];
+        [weakSelf rescan];
+    }]];
+    [self presentViewController:a animated:YES completion:nil];
+}
+
+- (void)pickTapped
+{
+    if (self.busy) return;
+    UIDocumentPickerViewController *picker =
+        [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[@"public.data"]
+                                                              inMode:UIDocumentPickerModeImport];
+    picker.delegate = self;
+    picker.allowsMultipleSelection = NO;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller
+didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
+{
+    NSURL *url = urls.firstObject;
+    if (!url) return;
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *docs = OPDocumentsPath();
+    if (!docs) return;
+
+    NSString *name = url.lastPathComponent;
+    if (name.length == 0) name = @"Minecraft.ipa";
+    if (![name.pathExtension.lowercaseString isEqualToString:@"ipa"]) {
+        name = [name stringByAppendingPathExtension:@"ipa"];
+    }
+    NSString *dest = [docs stringByAppendingPathComponent:name];
+    int n = 2;
+    while ([fm fileExistsAtPath:dest]) {
+        NSString *stem = [name stringByDeletingPathExtension];
+        dest = [docs stringByAppendingPathComponent:
+                OPF(@"%@_%d.ipa", stem, n++)];
+    }
+
+    NSError *e = nil;
+    if (![fm copyItemAtPath:url.path toPath:dest error:&e]) {
+        [self presentError:OPF(@"复制失败：%@", e.localizedDescription ?: @"未知错误")];
+        return;
+    }
+
+    [self appendLog:OPF(@"已导入 %@", dest.lastPathComponent)];
+    self.selectedPath = dest;
+    [self rescan];
+    self.selectedPath = dest;
+    [self syncSelection];
+    [self updateActionState];
+}
+
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller
+{
+}
+
+- (void)startTapped
+{
+    if (self.busy || self.selecting || self.selectedPath.length == 0) return;
+    for (OPFileRow *r in self.rows) [r closeSwipeAnimated:NO];
+    self.busy = YES;
+    self.shareButton.hidden = YES;
+    self.shareHint.hidden = YES;
+    self.progress.hidden = NO;
+    self.progress.progress = 0.0;
+    [self.logText setString:@""];
+    self.logView.text = @"";
+    [self updateActionState];
+    if (!self.logExpanded) { self.logExpanded = YES; [self applyLogStateAnimated:YES]; }
+    [self appendLog:@"开始处理…"];
+    self.statusLabel.text = T(@"准备中…");
+    OPDebugUI(@"开始单文件处理 %@ · 模式=%ld · 包名=%@ · 注入 dylib=%lu",
+              self.selectedPath.lastPathComponent, (long)self.modeControl.selectedSegmentIndex,
+              self.customBundleID ?: @"(原包名)", (unsigned long)OPDylibPaths().count);
+    __weak typeof(self) weakUI = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        UIView *bar = weakUI.progress;
+        OPDebugUI(@"进度条布局：frame=%@ hidden=%d alpha=%.2f 父=%@ 祖父=%@",
+                  NSStringFromCGRect(bar.frame), bar.hidden, bar.alpha,
+                  NSStringFromClass(bar.superview.class),
+                  NSStringFromClass(bar.superview.superview.class));
+    });
+
+    NSString *src = self.selectedPath;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        OPEngine *eng = [[OPEngine alloc] init];
+        eng.delegate = self;
+        NSString *err = nil;
+        BOOL inject = (self.modeControl.selectedSegmentIndex == OPInjectModeIndex);
+        NSArray<NSString *> *dylibs = inject ? OPDylibPaths() : @[];
+        if (inject && dylibs.count == 0) {
+            [self appendLog:@"✗ App 内没有找到 dylib，无法注入"];
+        }
+        NSString *out = [eng patchIPA:src dylibs:dylibs bundleID:self.customBundleID error:&err];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.busy = NO;
+            if (out) {
+                self.lastOutput = out;
+                self.shareButton.hidden = NO;
+                self.shareHint.hidden = NO;
+                OPDebugUI(@"单文件完成 → %@", out.lastPathComponent);
+                self.statusLabel.text = OPF(@"完成：%@", out.lastPathComponent);
+                [self appendLog:@"处理完成 ✓"];
+            } else {
+                OPDebugErr(@"单文件失败：%@", err ?: @"未知错误");
+                self.statusLabel.text = T(@"失败");
+                [self appendLog:OPF(@"✗ %@", err ?: @"未知错误")];
+                [self presentError:err ?: @"未知错误"];
+            }
+            [self updateActionState];
+            [self rescanQuiet];
+            if (out) {
+                self.statusLabel.text = OPF(@"完成：%@", out.lastPathComponent);
+            } else {
+                self.statusLabel.text = T(@"失败");
+            }
+        });
+    });
+}
+
+- (void)rescanQuiet
+{
+    BOOL busy = self.busy;
+    self.busy = NO;
+    NSString *keep = self.selectedPath;
+    [self rescan];
+    self.busy = busy;
+    if (self.pendingImport) { keep = self.pendingImport; self.pendingImport = nil; }
+    if (keep) { self.selectedPath = keep; [self syncSelection]; }
+}
+
+- (void)shareTapped
+{
+    if (self.lastOutput.length == 0) return;
+    NSURL *url = [NSURL fileURLWithPath:self.lastOutput];
+    UIActivityViewController *vc = [[UIActivityViewController alloc] initWithActivityItems:@[url]
+                                                                     applicationActivities:nil];
+    if (vc.popoverPresentationController) {
+        vc.popoverPresentationController.sourceView = self.shareButton;
+        vc.popoverPresentationController.sourceRect = self.shareButton.bounds;
+    }
+    [self presentViewController:vc animated:YES completion:nil];
+}
+
+- (void)presentError:(NSString *)msg
+{
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"处理失败"
+                                                              message:msg
+                                                       preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:a animated:YES completion:nil];
+}
+
+- (UIView *)buildDebugCard
+{
+    UILabel *head = OPLabel(@"4 · 调试", OPFont(UIFontTextStyleHeadline, UIFontWeightSemibold), OPLabelColor());
+
+    UILabel *title = OPLabel(@"记录调试日志", OPFont(UIFontTextStyleBody, UIFontWeightRegular), OPLabelColor());
+    [title setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+
+    self.debugSwitch = [[UISwitch alloc] init];
+    self.debugSwitch.on = [[NSUserDefaults standardUserDefaults] boolForKey:@"OPDebugEnabled"];
+    [self.debugSwitch addTarget:self action:@selector(debugToggled) forControlEvents:UIControlEventValueChanged];
+
+    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[title, self.debugSwitch]];
+    row.axis = UILayoutConstraintAxisHorizontal;
+    row.alignment = UIStackViewAlignmentCenter;
+    row.spacing = 12.0;
+
+    UILabel *hint = OPLabel(@"开启后会把日志写进「文件」App → 我的 iPhone/iPad → OreUI Patcher → OreUI-Debug.log，方便排查问题。",
+                            OPFont(UIFontTextStyleFootnote, UIFontWeightRegular), OPSecondaryLabelColor());
+
+    self.debugShareButton = [[OPLinkRow alloc] initWithFrame:CGRectZero];
+    self.debugShareButton.titleLabel.text = T(@"分享日志");
+    [self.debugShareButton addTarget:self action:@selector(shareDebugTapped)
+                    forControlEvents:UIControlEventTouchUpInside];
+    self.debugShareButton.hidden = ![[NSFileManager defaultManager] fileExistsAtPath:OPDebugPath()];
+
+    UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:
+                        @[head, row, hint, self.debugShareButton]];
+    box.axis = UILayoutConstraintAxisVertical;
+    box.spacing = 10.0;
+    return OPCard(box);
+}
+
+- (void)debugToggled
+{
+    OPDebugSetEnabled(self.debugSwitch.isOn);
+    self.debugShareButton.hidden = ![[NSFileManager defaultManager] fileExistsAtPath:OPDebugPath()];
+    [self appendLog:self.debugSwitch.isOn ? T(@"调试已开启") : T(@"调试已关闭")];
+}
+
+- (void)shareDebugTapped
+{
+    NSString *path = OPDebugPath();
+    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) return;
+    UIActivityViewController *vc = [[UIActivityViewController alloc]
+        initWithActivityItems:@[[NSURL fileURLWithPath:path]] applicationActivities:nil];
+    if (vc.popoverPresentationController) {
+        vc.popoverPresentationController.sourceView = self.debugShareButton;
+        vc.popoverPresentationController.sourceRect = self.debugShareButton.bounds;
+    }
+    [self presentViewController:vc animated:YES completion:nil];
+}
+
+- (UIView *)creditsSection:(NSString *)title body:(NSString *)body
+{
+    UILabel *head = OPLabel(title, OPFont(UIFontTextStyleCaption1, UIFontWeightSemibold),
+                            OPSecondaryLabelColor());
+    UILabel *text = OPLabel(body, OPFont(UIFontTextStyleFootnote, UIFontWeightRegular), OPLabelColor());
+    UIStackView *s = [[UIStackView alloc] initWithArrangedSubviews:@[head, text]];
+    s.axis = UILayoutConstraintAxisVertical;
+    s.spacing = 2.0;
+    return s;
+}
+
+- (UIView *)hairline
+{
+    UIView *v = [[UIView alloc] init];
+    v.translatesAutoresizingMaskIntoConstraints = NO;
+    v.backgroundColor = [UIColor colorWithWhite:0.5 alpha:0.20];
+    [v.heightAnchor constraintEqualToConstant:0.5].active = YES;
+    return v;
+}
+
+- (UIView *)creditsInfoRow:(NSString *)title value:(NSString *)value
+{
+    UILabel *t = OPLabel(title, OPFont(UIFontTextStyleCaption1, UIFontWeightSemibold),
+                         OPSecondaryLabelColor());
+    UILabel *v = OPLabel(value, OPFont(UIFontTextStyleFootnote, UIFontWeightRegular), OPLabelColor());
+    UIStackView *h = [[UIStackView alloc] initWithArrangedSubviews:@[t, v]];
+    h.axis = UILayoutConstraintAxisHorizontal;
+    h.alignment = UIStackViewAlignmentTop;
+    h.spacing = 12.0;
+    [t.widthAnchor constraintEqualToAnchor:h.widthAnchor multiplier:0.40].active = YES;
+    return h;
+}
+
+- (OPLinkRow *)creditsRow:(NSString *)title url:(NSString *)url action:(SEL)action
+{
+    OPLinkRow *row = [[OPLinkRow alloc] initWithFrame:CGRectZero];
+    row.titleLabel.text = T(title);
+    row.accessibilityIdentifier = url;
+    [row addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    return row;
+}
+
+- (void)openCreditsLink:(OPLinkRow *)sender
+{
+    NSString *url = sender.accessibilityIdentifier;
+    if (url.length == 0) return;
+    OPDebugUI(@"打开链接 %@", url);
+    [[UIApplication sharedApplication] openURL:[NSURL URLWithString:url] options:@{} completionHandler:nil];
+}
+
+- (void)copyGroupNumber
+{
+    UIPasteboard.generalPasteboard.string = @"1125588087";
+    OPDebugUI(@"已复制交流群号");
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:T(@"已复制群号 1125588087")
+                                                              message:T(@"没检测到 QQ，群号已复制")
+                                                       preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:T(@"好") style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:a animated:YES completion:nil];
+}
+
+- (void)openGroupChat
+{
+    UIApplication *app = [UIApplication sharedApplication];
+    NSURL *group = [NSURL URLWithString:
+        @"mqqapi://card/show_pslcard?src_type=internal&source=sharecard&version=1&uin=1125588087&card_type=group"];
+    if (group && [app canOpenURL:group]) {
+        OPDebugUI(@"打开 QQ 群卡片");
+        [app openURL:group options:@{} completionHandler:nil];
+        return;
+    }
+    NSURL *qq = [NSURL URLWithString:@"mqq://"];
+    if (qq && [app canOpenURL:qq]) {
+        OPDebugUI(@"QQ 已安装但群卡片打不开，打开 QQ");
+        [app openURL:qq options:@{} completionHandler:nil];
+        return;
+    }
+    [self copyGroupNumber];
+}
+
+- (UIView *)buildCreditsCard
+{
+    UILabel *head = OPLabel(@"5 · 鸣谢", OPFont(UIFontTextStyleHeadline, UIFontWeightSemibold), OPLabelColor());
+
+    UIStackView *info = [[UIStackView alloc] initWithArrangedSubviews:@[
+        [self creditsInfoRow:T(@"项目作者") value:@"xiaoli"],
+        [self creditsInfoRow:T(@"逆向与补丁思路贡献") value:@"奕帆雨顺"],
+        [self creditsInfoRow:T(@"测试与反馈") value:@"xiaoli、奕帆雨顺、银果集团、开朗的2年"],
+        [self creditsInfoRow:T(@"特别鸣谢")
+                       value:OPF(@"樱花祭喵%@\n银果集团%@",
+                                T(@"（为此项目提供仓库）"),
+                                T(@"（砸壳为我们提供调试、适配机会）"))],
+    ]];
+    info.axis = UILayoutConstraintAxisVertical;
+    info.spacing = 10.0;
+
+    NSArray<OPLinkRow *> *links = @[
+        [self creditsRow:@"奕帆雨顺的 B 站空间" url:@"https://space.bilibili.com/648037057"
+                  action:@selector(openCreditsLink:)],
+        [self creditsRow:@"樱花祭喵的 B 站空间" url:@"https://space.bilibili.com/498528472/"
+                  action:@selector(openCreditsLink:)],
+        [self creditsRow:@"xiaoli 的 QQ 空间" url:@"https://3946972582.qzone.qq.com/"
+                  action:@selector(openCreditsLink:)],
+        [self creditsRow:@"银果集团的 B 站空间" url:@"https://b23.tv/uLw0ctk"
+                  action:@selector(openCreditsLink:)],
+        [self creditsRow:@"开朗的2年的 B 站空间" url:@"https://b23.tv/IMDsTrm"
+                  action:@selector(openCreditsLink:)],
+    ];
+    NSMutableArray<UIView *> *linkItems = [NSMutableArray array];
+    for (NSUInteger i = 0; i < links.count; i++) {
+        if (i > 0) [linkItems addObject:[self hairline]];
+        [linkItems addObject:links[i]];
+    }
+    OPLinkRow *groupRow = [self creditsRow:@"加入交流群 1125588087" url:nil
+                                    action:@selector(openGroupChat)];
+    [linkItems addObject:[self hairline]];
+    [linkItems addObject:groupRow];
+    [linkItems addObject:[self hairline]];
+    [linkItems addObject:[self creditsRow:@"关于本工具" url:nil action:@selector(showAbout)]];
+
+    UIStackView *linkBox = [[UIStackView alloc] initWithArrangedSubviews:linkItems];
+    linkBox.axis = UILayoutConstraintAxisVertical;
+    linkBox.spacing = 0.0;
+
+    UILabel *note = OPLabel(@"本界面版由原「Minecraft iOS IPA Ore UI 自动处理工具 1.0.1」重制而来，打补丁思路与三个 dylib 均来自原作者。感谢以上人员对本项目的贡献与支持。",
+                            OPFont(UIFontTextStyleCaption1, UIFontWeightRegular), OPSecondaryLabelColor());
+
+    UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:@[head, info, [self hairline], linkBox, note]];
+    box.axis = UILayoutConstraintAxisVertical;
+    box.spacing = 12.0;
+    [box setCustomSpacing:0.0 afterView:linkBox];
+    return OPCard(box);
+}
+
+- (void)languageTapped
+{
+    if (self.busy) return;
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:T(@"语言")
+                                                                   message:nil
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    NSString *cur = [[NSUserDefaults standardUserDefaults] stringForKey:kOPLangDefaultsKey];
+    if (cur.length == 0) cur = @"auto";
+
+    for (NSArray<NSString *> *row in OPLangTable()) {
+        NSString *code = row[0];
+        NSString *name = [row[1] isEqualToString:@"跟随系统"] ? T(@"跟随系统") : row[1];
+        if ([code isEqualToString:cur]) name = [name stringByAppendingString:@"  ✓"];
+        [sheet addAction:[UIAlertAction actionWithTitle:name
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+            [[NSUserDefaults standardUserDefaults] setObject:code forKey:kOPLangDefaultsKey];
+            [self applyLanguageAndReload];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:T(@"取消")
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+    if (sheet.popoverPresentationController) {
+        sheet.popoverPresentationController.barButtonItem = self.navigationItem.leftBarButtonItem;
+    }
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)applyLanguageAndReload
+{
+    OPLoadLanguage();
+    OPDebugUI(@"切换语言 → %@", OPResolvedLang());
+    OPViewController *vc = [[OPViewController alloc] init];
+
+    vc.demoFiles = self.demoFiles;
+    [self.navigationController setViewControllers:@[vc] animated:NO];
+}
+
+- (void)showAbout
+{
+    NSDictionary *info = [[NSBundle mainBundle] infoDictionary];
+    NSString *msg = [NSString stringWithFormat:@"%@\n\n%@\n%@\n%@\n%@\n\n%@ %@ (%@)",
+        T(@"把你砸壳的 Minecraft IPA 打上「去掉 Ore UI」补丁，再重新打包。"),
+        T(@"• 全程在本机完成，不联网、不上传"),
+        T(@"• 产物没有签名：越狱设备用 TrollStore 装，未越狱设备要用你自己的证书重签"),
+        T(@"• 注入模式会额外放入 3 个 dylib（HyniSign 已实测可在未越狱设备登录 Xbox），重签时要连它们一起签"),
+        T(@"• 修改游戏二进制可能违反使用条款，仅供学习研究"),
+        T(@"版本"),
+        info[@"CFBundleShortVersionString"] ?: @"?",
+        info[@"CFBundleVersion"] ?: @"?"];
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:T(@"关于")
+                                                              message:msg
+                                                       preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:T(@"好") style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:a animated:YES completion:nil];
+}
+
+/* ---- logging ---- */
+
+- (void)appendLog:(NSString *)line
+{
+    NSDateFormatter *df = [[NSDateFormatter alloc] init];
+    df.dateFormat = @"HH:mm:ss";
+    NSString *stamp = [df stringFromDate:[NSDate date]];
+    [self.logText appendFormat:@"[%@] %@\n", stamp, line];
+    self.logCount++;
+    if (!self.logExpanded) self.logHeader.valueLabel.text = OPF(@"%lu 条", (unsigned long)self.logCount);
+    OPDebug(@"%@", line);
+    self.logView.text = self.logText;
+    if (self.logView.text.length > 0) {
+        NSRange r = NSMakeRange(self.logView.text.length - 1, 1);
+        [self.logView scrollRangeToVisible:r];
+    }
+}
+
+/* ---- engine delegate ---- */
+
+- (void)engineLog:(NSString *)line
+{
+    dispatch_async(dispatch_get_main_queue(), ^{ [self appendLog:line]; });
+}
+
+- (void)engineProgress:(float)progress status:(NSString *)status
+{
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.batchRunning) return;
+        if (self.progress.hidden) {
+            self.progress.hidden = NO;
+            OPDebugUI(@"进度条由隐藏 → 显示（frame=%@）", NSStringFromCGRect(self.progress.frame));
+        }
+        [self.progress setProgress:progress animated:NO];
+        self.statusLabel.text = status;
+        int bucket = (int)(progress * 20.0f);      /* 每 5% 记一条，避免日志爆量 */
+        if (bucket != self.lastProgressBucket) {
+            self.lastProgressBucket = bucket;
+            OPDebugUI(@"progress %.0f%% · %@ · bar=%@ h=%.1f", progress * 100.0, status,
+                      NSStringFromCGRect(self.progress.frame), CGRectGetHeight(self.progress.frame));
+        }
+    });
+}
+
+@end
+
+/* ------------------------------------------------------------------ */
+/* App delegate + entry point                                          */
+/* ------------------------------------------------------------------ */
+
+@interface OPAppDelegate : UIResponder <UIApplicationDelegate>
+@property (nonatomic, strong) UIWindow *window;
+@property (nonatomic, copy) NSString *lastImportSignature;
+@property (nonatomic, assign) CFAbsoluteTime lastImportTime;
+@end
+
+@implementation OPAppDelegate
+
+- (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions
+{
+    OPInstallExceptionLogger();
+    if ([[NSUserDefaults standardUserDefaults] boolForKey:@"OPDebugEnabled"]) {
+        gOPDebugOn = YES;
+        gOPDebugStart = CFAbsoluteTimeGetCurrent();
+    }
+
+    OPDebugSys(@"didFinishLaunching · %@", OPEnvironmentSummary());
+
+    self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+
+    OPViewController *vc = [[OPViewController alloc] init];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+    if (@available(iOS 11.0, *)) nav.navigationBar.prefersLargeTitles = YES;
+
+    self.window.rootViewController = nav;
+
+    [self.window makeKeyAndVisible];
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        OPCleanInbox(60.0);
+    });
+
+    NSURL *launchURL = launchOptions[UIApplicationLaunchOptionsURLKey];
+    if (launchURL.isFileURL) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [self importURL:launchURL];
+        });
+    }
+    return YES;
+}
+
+- (void)applicationDidEnterBackground:(UIApplication *)application
+{
+    OPDebugSys(@"进入后台 · 进程 %.0f MB", OPResidentMB());
+}
+
+- (void)applicationWillEnterForeground:(UIApplication *)application
+{
+    OPDebugSys(@"回到前台 · 进程 %.0f MB", OPResidentMB());
+    OPCleanInbox(60.0);
+}
+
+- (void)applicationDidReceiveMemoryWarning:(UIApplication *)application
+{
+    OPDebugWarn(@"收到内存警告 · 进程 %.0f MB", OPResidentMB());
+}
+
+- (BOOL)application:(UIApplication *)app openURL:(NSURL *)url
+            options:(NSDictionary<UIApplicationOpenURLOptionsKey, id> *)options
+{
+    if (!url.isFileURL) return NO;
+    [self importURL:url];
+    return YES;
+}
+
+- (BOOL)application:(UIApplication *)application handleOpenURL:(NSURL *)url
+{
+    if (!url.isFileURL) return NO;
+    [self importURL:url];
+    return YES;
+}
+
+- (void)importURL:(NSURL *)url
+{
+    BOOL scoped = [url startAccessingSecurityScopedResource];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *docs = OPDocumentsPath();
+    NSString *inbox = [docs stringByAppendingPathComponent:@"Inbox"];
+    NSString *name = url.lastPathComponent.length ? url.lastPathComponent : @"Minecraft.ipa";
+    if (![name.pathExtension.lowercaseString isEqualToString:@"ipa"]) {
+        name = [name stringByAppendingPathExtension:@"ipa"];
+    }
+
+    NSDictionary *srcAttrs = [fm attributesOfItemAtPath:url.path error:NULL];
+    unsigned long long srcSize = [srcAttrs[NSFileSize] unsignedLongLongValue];
+    OPDebugIO(@"收到分享文件 %@ · %.1f MB · 来源=%@", name, srcSize / 1048576.0,
+              [url.path hasPrefix:inbox] ? @"Inbox" : url.path);
+
+    /* 同一个文件经常被投递两次（launchOptions + openURL），10 秒内同尺寸同名直接忽略 */
+    NSString *signature = [NSString stringWithFormat:@"%@|%llu", name, srcSize];
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (self.lastImportSignature.length &&
+        [self.lastImportSignature isEqualToString:signature] &&
+        (now - self.lastImportTime) < 10.0) {
+        OPDebugWarn(@"忽略重复投递：%@（%.1f s 内第二次）", name, now - self.lastImportTime);
+        if ([url.path hasPrefix:inbox]) [fm removeItemAtPath:url.path error:NULL];
+        if (scoped) [url stopAccessingSecurityScopedResource];
+        return;
+    }
+    self.lastImportSignature = signature;
+    self.lastImportTime = now;
+
+    /* 已经有同名同尺寸的文件，直接复用，不再复制出一份 _2 */
+    NSString *existing = [docs stringByAppendingPathComponent:name];
+    NSDictionary *existAttrs = [fm attributesOfItemAtPath:existing error:NULL];
+    if (existAttrs && [existAttrs[NSFileSize] unsignedLongLongValue] == srcSize) {
+        OPDebug(@"已存在同名同尺寸文件，复用而不重复导入：%@", name);
+        if ([url.path hasPrefix:inbox]) [fm removeItemAtPath:url.path error:NULL];
+        if (scoped) [url stopAccessingSecurityScopedResource];
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"OPImportedFile" object:existing];
+        return;
+    }
+
+    NSString *dest = existing;
+    int i = 2;
+    while ([fm fileExistsAtPath:dest]) {
+        NSString *stem = [name stringByDeletingPathExtension];
+        dest = [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_%d.ipa", stem, i++]];
+    }
+    NSError *err = nil;
+    [fm removeItemAtPath:dest error:NULL];
+    BOOL ok = [fm copyItemAtPath:url.path toPath:dest error:&err];
+    if (scoped) [url stopAccessingSecurityScopedResource];
+    if (!ok) {
+        OPDebugErr(@"复制失败：%@ → %@：%@", url.path, dest, err.localizedDescription);
+        return;
+    }
+    if ([url.path hasPrefix:inbox]) {
+        [fm removeItemAtPath:url.path error:NULL];
+        OPDebugIO(@"导入后清理 Inbox 原件：%@", url.lastPathComponent);
+    }
+    OPDebugIO(@"导入完成 → %@", dest.lastPathComponent);
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"OPImportedFile" object:dest];
+}
+
+@end
+
+/* CLI mode: OreUIPatcher patch <in.ipa> <out.ipa> */
+
+@interface OPCLIDelegate : NSObject <OPEngineDelegate>
+@end
+
+@implementation OPCLIDelegate
+- (void)engineLog:(NSString *)line { fprintf(stderr, "%s\n", line.UTF8String); }
+- (void)engineProgress:(float)p status:(NSString *)s {
+    fprintf(stderr, "[%.0f%%] %s\n", p * 100, s.UTF8String);
+}
+@end
+
+static int runIcon(int argc, char *argv[])
+{
+    if (argc < 3) return 2;
+    CGFloat size = (CGFloat)atof(argv[2]);
+    NSString *out = (argc > 3) ? [NSString stringWithUTF8String:argv[3]]
+                               : [OPDocumentsPath()
+                                  stringByAppendingPathComponent:@"AppIcon.png"];
+
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.scale = 1.0;
+    fmt.opaque = YES;
+    UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(size, size) format:fmt];
+    UIImage *img = [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        CGContextRef cg = ctx.CGContext;
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGFloat colors[8] = {0.08f, 0.42f, 0.95f, 1.0f, 0.03f, 0.24f, 0.66f, 1.0f};
+        CGGradientRef g = CGGradientCreateWithColorComponents(cs, colors, NULL, 2);
+        CGContextDrawLinearGradient(cg, g, CGPointMake(0, 0), CGPointMake(size, size), 0);
+        CGGradientRelease(g);
+        CGColorSpaceRelease(cs);
+
+        UIFont *big = [UIFont systemFontOfSize:size * 0.30 weight:UIFontWeightBold];
+        UIFont *small = [UIFont systemFontOfSize:size * 0.115 weight:UIFontWeightSemibold];
+        NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
+        ps.alignment = NSTextAlignmentCenter;
+        NSDictionary *a1 = @{NSFontAttributeName: big, NSForegroundColorAttributeName: [UIColor whiteColor],
+                             NSParagraphStyleAttributeName: ps};
+        NSDictionary *a2 = @{NSFontAttributeName: small,
+                             NSForegroundColorAttributeName: [UIColor colorWithWhite:1.0 alpha:0.82],
+                             NSParagraphStyleAttributeName: ps};
+        NSString *t1 = @"OreUI";
+        NSString *t2 = @"PATCHER";
+        CGSize s1 = [t1 sizeWithAttributes:a1];
+        CGSize s2 = [t2 sizeWithAttributes:a2];
+        CGFloat total = s1.height + size * 0.02 + s2.height;
+        CGFloat y = (size - total) / 2.0;
+        [t1 drawInRect:CGRectMake(0, y, size, s1.height) withAttributes:a1];
+        [t2 drawInRect:CGRectMake(0, y + s1.height + size * 0.02, size, s2.height) withAttributes:a2];
+    }];
+    NSData *png = UIImagePNGRepresentation(img);
+    BOOL ok = png && [png writeToFile:out options:NSDataWritingAtomic error:NULL];
+    NSLog(@"icon %@ ok=%d", out, (int)ok);
+    return ok ? 0 : 1;
+}
+
+static int runLocate(const char *path)
+{
+    char err[512] = {0};
+    mo_t mo;
+    int fd = -1;
+    mo_cand cand;
+    memset(&cand, 0, sizeof(cand));
+    if (mo_open(&mo, path, &fd, err, sizeof(err)) != 0) {
+        fprintf(stderr, "open failed: %s\n", err);
+        return 1;
+    }
+    int rc = mo_locate(&mo, &cand, err, sizeof(err));
+    if (rc != 0) {
+        fprintf(stderr, "locate failed: %s\n", err);
+        mo_close(&mo, fd);
+        return 1;
+    }
+    printf("method=%s offset=0x%08llX score=%d base=%d patched=%d why=%s\n",
+           cand.method, (unsigned long long)cand.off, cand.score, cand.base_score,
+           cand.patched, cand.why);
+    mo_close(&mo, fd);
+    return 0;
+}
+
+static int runSnapshot(int argc, char *argv[])
+{
+    if (argc < 6) {
+        fprintf(stderr, "usage: OreUIPatcher snapshot <w> <h> <scale> <out.png> [demo]\n");
+        return 2;
+    }
+    CGFloat w = (CGFloat)atof(argv[2]);
+    CGFloat h = (CGFloat)atof(argv[3]);
+    CGFloat scale = (CGFloat)atof(argv[4]);
+    NSString *out = [NSString stringWithUTF8String:argv[5]];
+    if ([out isEqualToString:@"docs"]) {
+        NSString *docs = OPDocumentsPath();
+        out = [docs stringByAppendingPathComponent:@"snapshot.png"];
+    }
+    BOOL demo = (argc > 6 && strcmp(argv[6], "demo") == 0);
+
+    OPViewController *vc = [[OPViewController alloc] init];
+    if (demo) vc.demoFiles = @[@"Minecraft_1.26.70.ipa", @"Minecraft_1.21.0_No_oreui.ipa"];
+
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+    if (@available(iOS 11.0, *)) nav.navigationBar.prefersLargeTitles = YES;
+
+    UIWindow *win = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, w, h)];
+    win.rootViewController = nav;
+    [win makeKeyAndVisible];
+    [vc loadViewIfNeeded];
+    [nav.view layoutIfNeeded];
+    if (getenv("OP_SWIPE") && vc.rows.count > 0) {
+        [vc.rows[0] openSwipeForPreview];
+    }
+    if (getenv("OP_SIMSTART")) {
+        vc.busy = YES;
+        vc.shareButton.hidden = YES;
+        vc.progress.hidden = NO;
+        vc.progress.progress = 0.0f;
+        [vc updateActionState];
+        [vc appendLog:@"开始处理…"];
+        [vc engineProgress:0.45f status:@"重写打包 0 / 35668"];
+        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.3]];
+    }
+    if (getenv("OP_DEMOPROGRESS")) {
+        vc.progress.hidden = NO;
+        vc.progress.progress = 0.45f;
+        vc.statusLabel.text = @"分析 Mach-O…";
+    }
+    if (getenv("OP_SHARE")) {
+        vc.shareButton.hidden = NO;
+        vc.shareHint.hidden = NO;
+        vc.statusLabel.text = @"完成：Minecraft_1.26.70_No_oreui.ipa";
+        [vc setValue:@YES forKey:@"logExpanded"];
+    }
+    if (getenv("OP_SELECT")) {
+        [vc toggleSelecting];
+        for (NSUInteger i = 0; i < vc.files.count; i++) {
+            if (i % 2 == 0) [vc.selection addObject:vc.files[i]];
+        }
+        [vc syncRowsForSelecting];
+        [vc updateBatchBar];
+    }
+    [nav.view setNeedsLayout];
+    [nav.view layoutIfNeeded];
+    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.35]];
+    [nav.view layoutIfNeeded];
+
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.scale = scale;
+    fmt.opaque = YES;
+    UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(w, h) format:fmt];
+    UIImage *img = [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        CGContextRef cg = ctx.CGContext;
+        UIGraphicsPushContext(cg);
+        [win.layer renderInContext:cg];
+        UIGraphicsPopContext();
+    }];
+    NSData *png = UIImagePNGRepresentation(img);
+    if (!png) { fprintf(stderr, "render failed\n"); return 1; }
+    NSError *werr = nil;
+    BOOL ok = [png writeToFile:out options:NSDataWritingAtomic error:&werr];
+    NSLog(@"snapshot %@ bytes=%lu ok=%d err=%@", out, (unsigned long)png.length, (int)ok, werr);
+    return ok ? 0 : 1;
+}
+
+static int runImportTest(const char *srcPath)
+{
+    NSString *src = [NSString stringWithUTF8String:srcPath];
+    NSString *docs = OPDocumentsPath();
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *n in [fm contentsOfDirectoryAtPath:docs error:NULL]) {
+        if ([n.pathExtension isEqualToString:@"ipa"]) [fm removeItemAtPath:[docs stringByAppendingPathComponent:n] error:NULL];
+    }
+    OPAppDelegate *delegate = [[OPAppDelegate alloc] init];
+    [delegate importURL:[NSURL fileURLWithPath:src]];
+    [delegate importURL:[NSURL fileURLWithPath:src]];   /* 模拟重复投递 */
+    NSArray *left = [[fm contentsOfDirectoryAtPath:docs error:NULL]
+                     filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"SELF ENDSWITH %@", @".ipa"]];
+    printf("Documents 里剩余 %lu 个 IPA：%s\n", (unsigned long)left.count,
+           [[left componentsJoinedByString:@", "] UTF8String]);
+    return left.count == 1 ? 0 : 1;
+}
+
+static int runDebugTest(void)
+{
+    OPDebugSetEnabled(YES);
+    OPDebug(@"test line 1");
+    OPDebugEng(@"test engine line %d", 42);
+    OPDebugUI(@"test ui line");
+    OPDebugWarn(@"test warn");
+    OPDebugErr(@"test error");
+    printf("log path: %s\n", OPDebugPath().UTF8String);
+    NSString *body = [NSString stringWithContentsOfFile:OPDebugPath() encoding:NSUTF8StringEncoding error:NULL];
+    printf("---- content ----\n%s\n", (body ?: @"(nil)").UTF8String);
+    return body.length > 0 ? 0 : 1;
+}
+
+static int runSelfTest(void)
+{
+    OPFileRow *row = [[OPFileRow alloc] initWithFrame:CGRectMake(0, 0, 320, 60)];
+    row.titleLabel.text = @"test.ipa";
+    row.subLabel.text = @"700 MB";
+    row.translatesAutoresizingMaskIntoConstraints = YES;
+    row.frame = CGRectMake(0, 0, 320, 60);
+    [row layoutIfNeeded];
+    printf("row bounds: %.0fx%.0f, subviews %lu\n",
+           row.bounds.size.width, row.bounds.size.height, (unsigned long)row.subviews.count);
+
+    CGFloat xs[3] = {10, 160, 300};
+    const char *names[3] = {"left", "middle", "right-edge"};
+    int failures = 0;
+    for (int i = 0; i < 3; i++) {
+        UIView *hit = [row hitTest:CGPointMake(xs[i], 30) withEvent:nil];
+        BOOL ok = (hit == row);
+        if (!ok) failures++;
+        printf("closed %-10s -> %s  %s\n", names[i], NSStringFromClass([hit class]).UTF8String,
+               ok ? "OK" : "FAIL(expected row)");
+    }
+
+    [row openSwipeForPreview];
+    UIView *hit = [row hitTest:CGPointMake(300, 30) withEvent:nil];
+    BOOL ok = [hit isKindOfClass:[UIButton class]];
+    if (!ok) failures++;
+    printf("open   right-edge -> %s  %s\n", NSStringFromClass([hit class]).UTF8String,
+           ok ? "OK(delete button)" : "FAIL(expected button)");
+
+    printf(failures ? "SELFTEST FAILED (%d)\n" : "SELFTEST OK\n", failures);
+    return failures ? 1 : 0;
+}
+
+static int runCLI(const char *inPath, const char *outPath, int inject)
+{
+    NSString *src = [NSString stringWithUTF8String:inPath];
+    OPCLIDelegate *del = [[OPCLIDelegate alloc] init];
+    OPEngine *eng = [[OPEngine alloc] init];
+    eng.delegate = del;
+    NSString *err = nil;
+    NSArray<NSString *> *dylibs = inject ? OPDylibPaths() : @[];
+    const char *bidEnv = getenv("OP_BUNDLE_ID");
+    NSString *bundleID = (bidEnv && *bidEnv) ? [NSString stringWithUTF8String:bidEnv] : nil;
+    NSString *out = [eng patchIPA:src dylibs:dylibs bundleID:bundleID error:&err];
+    if (!out) {
+        fprintf(stderr, "FAILED: %s\n", (err ?: @"unknown").UTF8String);
+        return 1;
+    }
+    if (strcmp(out.fileSystemRepresentation, outPath) != 0) {
+        NSError *moveErr = nil;
+        [[NSFileManager defaultManager] removeItemAtPath:[NSString stringWithUTF8String:outPath] error:NULL];
+        if (![[NSFileManager defaultManager] moveItemAtPath:out
+                                                     toPath:[NSString stringWithUTF8String:outPath]
+                                                      error:&moveErr]) {
+            fprintf(stderr, "MOVE FAILED: %s\n", (moveErr.localizedDescription ?: @"?").UTF8String);
+            return 1;
+        }
+    }
+    fprintf(stderr, "OK -> %s\n", outPath);
+    return 0;
+}
+
+int main(int argc, char *argv[])
+{
+    @autoreleasepool {
+        if (getenv("OP_BOOT")) {
+            fprintf(stderr, "boot: start\n"); fflush(stderr);
+            OPAppDelegate *d = [[OPAppDelegate alloc] init];
+            fprintf(stderr, "boot: delegate\n"); fflush(stderr);
+            BOOL ok = [d application:[UIApplication sharedApplication]
+        didFinishLaunchingWithOptions:@{}];
+            fprintf(stderr, "boot: didFinishLaunching=%d\n", (int)ok); fflush(stderr);
+            [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.5]];
+            fprintf(stderr, "boot: runloop ok\n"); fflush(stderr);
+            return 0;
+        }
+        if (getenv("OP_DEBUG")) {
+            gOPDebugStart = CFAbsoluteTimeGetCurrent();
+            OPDebugSetEnabled(YES);
+        }
+        if (argc >= 4 && strcmp(argv[1], "patch") == 0) {
+            int inject = (argc >= 5 && strcmp(argv[4], "--inject") == 0) ? 1 : 0;
+            return runCLI(argv[2], argv[3], inject);
+        }
+        if (argc >= 2 && strcmp(argv[1], "snapshot") == 0) {
+            return runSnapshot(argc, argv);
+        }
+        if (argc >= 3 && strcmp(argv[1], "locate") == 0) {
+            return runLocate(argv[2]);
+        }
+        if (argc >= 3 && strcmp(argv[1], "importtest") == 0) {
+            return runImportTest(argv[2]);
+        }
+        if (argc >= 2 && strcmp(argv[1], "debugtest") == 0) {
+            return runDebugTest();
+        }
+        if (argc >= 2 && strcmp(argv[1], "selftest") == 0) {
+            return runSelfTest();
+        }
+        if (argc >= 3 && strcmp(argv[1], "icon") == 0) {
+            return runIcon(argc, argv);
+        }
+        return UIApplicationMain(argc, argv, nil, NSStringFromClass([OPAppDelegate class]));
+    }
+}

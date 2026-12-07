@@ -1,0 +1,16 @@
+# 构建产物
+build/
+*.ipa
+*.app/
+*.xcarchive
+
+# 本地测试样本
+test/
+tests/
+*.log
+OreUI-Debug.log*
+
+# 系统垃圾
+.DS_Store
+__pycache__/
+*.pyc
