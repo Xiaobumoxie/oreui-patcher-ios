@@ -1,0 +1,156 @@
+# OreUI Patcher · iOS 原生版
+
+把桌面 / 越狱脚本版的 [OreUI_Patcher] 重写成**一个原生 iOS App**：选一个你自己砸壳的
+Minecraft IPA，它负责定位 `getTechStackForScreen`、改 8 字节、按需注入 3 个 dylib，
+再流式重打包出 `*_No_oreui.ipa`。
+
+- 支持 iOS 12.0+，iPhone（含灵动岛/折叠屏）、iPad，compact 单列 / regular 两列自适应
+- **6 种语言**：简体中文（默认）/ 繁體中文（台灣）/ 繁體中文（香港）/ English / 日本語 / 한국어；跟随系统，系统语言不在列表内时回落 **简体中文**
+- 全程离线；产物未签名，签名由你自己完成
+
+> ⚠️ 仅供学习研究。修改游戏二进制可能违反 Minecraft 使用条款；本仓库不含游戏本体、
+> 不含砸壳与签名工具。第三方内容与商标说明见 [NOTICE.md](NOTICE.md)，代码许可见 [LICENSE](LICENSE)。
+
+![手机布局](preview/layout_phone.png)
+
+把桌面/越狱脚本版 [OreUI_Patcher]（Python + 本地 Web 界面）重写成**一个原生 iOS App**：
+把你自己砸壳的 `Minecraft.ipa` 丢进 App，它负责定位 `getTechStackForScreen`、把函数头 8 字节改成
+`mov w0, #0; ret`，再流式重打包出一个 `*_No_oreui.ipa`。
+
+全程离线，不联网，产物未签名（签名交给你自己的证书）。
+
+---
+
+## 1. 它做了什么
+
+| 步骤 | 实现 |
+|---|---|
+| 读 IPA | 自己写的 ZIP 中央目录解析（C，`core/zipipa.c`），不解包整包 |
+| 找 Info.plist | `Payload/*.app/Info.plist` → `CFBundleExecutable` |
+| 解主程序 | 流式 inflate 到临时文件（314–350 MB） |
+| 定位函数 | 移植 `main.py` 的两套策略：`named-registration`（`getTechStackForScreen` 交叉引用）与 `LC_FUNCTION_STARTS-structural`（指令形状打分） |
+| 打补丁 | 写 `00 00 80 52 C0 03 5F D6`（`mov w0,#0; ret`） |
+| 注入（可选） | `core/inject.c`：在 load commands 后面追加 3 条 `LC_LOAD_DYLIB`，并把 `HyniSign / libhynisloader / HyniSwizzleFPS` 以 0755 写进 `.app` |
+| 重打包 | 逐 entry 拷贝，只有主程序重新 deflate；保留压缩方式、时间戳、属性、注释 |
+| 自校验 | 重新打开产物、在补丁偏移回读 8 字节比对，不一致就删掉输出 |
+
+**不做的事**：不砸壳（需要 DumpDecrypter 之类）、不签名。
+
+## 2. 兼容性
+
+- **最低系统：iOS 12.0**（`LC_BUILD_VERSION minos 12.0`，所有 iOS 13+ API 都有 `@available` 回退）
+- **机型**：非全面屏 iPhone（SE/8，无底部安全区）、全面屏 iPhone、灵动岛机型、iPad 全系
+- **布局**：Auto Layout + `safeAreaLayoutGuide` + `readableContentGuide`，内容最大宽度 660pt 居中；
+  iPad 分屏/横屏只靠约束，不写死尺寸
+- **深色模式**：全部用语义色（iOS 12 上退化为浅色）
+- **多语言**：简体中文 / 繁體中文（台灣）/ 繁體中文（香港）/ English / 日本語 / 한국어，右上角「文A」随时切换，也可以跟随系统；日志和错误提示一起翻译
+- **鸣谢**：底部「4 · 鸣谢」卡片列出原作者与贡献者，点「关于」看使用条款提示
+- **改包名 + 常用包名**：处理页有「包名：原包名」按钮，填一个新 Bundle ID（如 `com.you.minecraft`）就能和 App Store 版 Minecraft 共存；留空则保持原包名。主 Info.plist 与 PlugIns/*.appex 的 ID 会一起改。填过的 ID 会记进「常用包名」（最多 5 个，最近优先），再点按钮直接挑，支持一键清除
+- **分享导入**：声明了 `com.apple.itunes.ipa` 文档类型，在「文件」里长按 IPA → 分享，可以直接分享到 OreUI Patcher；App 收到后会复制进自己的目录并自动选中
+- **批量选择**：右上角「选择」进入多选，底部条可以「处理选中」（顺序跑，跳过已处理产物）或「删除选中」
+- **自适应布局**：compact 单列、regular 两列（iPad / 折叠屏展开 / 分屏），跟随尺寸类实时重排
+- **侧滑删除**：列表项左滑露出红色「删除」，点一下就把这个 IPA（导入的或产物）从 App 里删掉；同时只允许一行展开，处理过程中禁止删除
+- **动态字体**：`UIFontMetrics` 缩放 + `adjustsFontForContentSizeCategory`
+- **iPad**：支持全部四个方向、`UIRequiresFullScreen = NO`（可分屏）
+
+已知限制：iOS 12/13 的全面屏设备没有自定义启动图，可能以兼容模式（上下黑边）启动；
+iOS 14+ 用 `UILaunchScreen` 不受影响。
+
+## 3. 目录
+
+```
+oreuiapp/
+├─ app/main.m          # 界面 + 处理引擎 + CLI（含文件选择器、模式切换）
+├─ app/Info.plist
+├─ app/icons/          # AppIcon（脚本生成）
+├─ dylibs/             # 随 App 打包的 3 个 dylib（注入时塞进目标包）
+├─ core/macho.c/.h     # Mach-O 解析、函数定位、打分（移植自 main.py）
+├─ core/inject.c/.h    # LC_LOAD_DYLIB 注入（移植自 injector.py）
+├─ core/zipipa.c/.h    # 流式 ZIP 读 / 重写
+├─ tools/lscheck.m     # 排查用：查 LaunchServices 是否登记
+├─ build.sh            # 一键编译 + ldid 签名 + 打包 .ipa
+└─ preview/*.png       # 离屏渲染的界面截图（SE / iPhone / iPad）
+```
+
+## 4. 编译
+
+在这台 iPad 上（roothide 越狱，clang 14 + iPhoneOS16.5 SDK）：
+
+```bash
+sh build.sh              # 产出 ./OreUIPatcher.ipa
+SDK=/path/to/iPhoneOS.sdk OUT=/tmp/build sh build.sh
+```
+
+编译命令本质是：
+
+```bash
+clang -target arm64-apple-ios12.0 -isysroot "$SDK" -fobjc-arc -O2 \
+      app/main.m core/macho.c core/zipipa.c \
+      -framework UIKit -framework Foundation -framework CoreGraphics -lz \
+      -o "Payload/OreUI Patcher.app/OreUIPatcher"
+```
+
+在 macOS 上用 Xcode 的 iPhoneOS SDK 同样可以编译（不需要 Xcode 工程，纯命令行）。
+
+## 5. 装到未越狱设备
+
+产物是**未签名**的（ad-hoc 签名只在越狱机上有效），未越狱设备必须用**你自己的证书**重签：
+
+1. 电脑装 [Sideloadly] 或 AltStore，登录你的 Apple ID（免费 7 天 / 付费开发者 1 年）
+2. 把 `OreUIPatcher.ipa` 拖进去，填 Apple ID，Start
+3. 手机上「设置 → 通用 → VPN与设备管理」信任证书
+4. 首次打开会要求信任，之后就能用
+
+> 免费证书 7 天到期，到期重签一次即可，App 里的 IPA 和产物不受影响。
+
+## 6. 怎么用
+
+1. 打开 App，点「从「文件」中选择 IPA…」，直接选你砸壳好的 `Minecraft.ipa`
+   （也可以先把 .ipa 放进「文件」App → 我的 iPhone/iPad → **OreUI Patcher**，再点右上角刷新）
+2. 选「处理模式」：
+   - **仅去 OreUI**：只改 8 字节，产物 `*_No_oreui.ipa`
+   - **去 OreUI + 注入**：额外注入 3 个 dylib，产物 `*_No_oreui_all.ipa`。
+     `HyniSign` 会 hook `SecItemAdd/CopyMatching/Update/Delete`、`SecKeyCreateRandomKey/GeneratePair`，
+     把签名/钥匙串校验「脱敏」，这样**不用巨魔、只用证书重签也能登录 Xbox 账户**；
+     `libhynisloader` 负责装载资源包，`HyniSwizzleFPS` 解帧率上限。
+3. 点「开始处理」，进度条走完会生成产物；不需要的包在列表里**左滑 → 删除**即可清掉
+4. 点「导出结果」分享出来，用你的证书给**这个产物**签一次名再安装
+
+> 注入模式要求主程序头部有足够空闲空间（正常 Minecraft 包有 40 KB 左右）；
+> 空间不够会直接报错而不是硬改。产物里 3 个 dylib 都已放进 `.app` 并带上 0755 权限，
+> 重签时记得让签名工具**连 dylib 一起签**（Sideloadly / ESign 会自动处理，纯 zsign 需加 `-l`）。
+
+命令行也能跑（越狱机 / 有签名的环境）：
+
+```bash
+OreUIPatcher patch Minecraft.ipa out.ipa            # 仅去 OreUI
+OreUIPatcher patch Minecraft.ipa out.ipa --inject   # 去 OreUI + 注入 dylib
+OreUIPatcher locate ./minecraftpe                   # 只定位，不写文件
+```
+
+## 7. 验证记录
+
+- 合成样本（`tools/make_fixture.py`）：定位命中 `LC_FUNCTION_STARTS-structural`，
+  offset `0x1000`、score 143，特征与 Python 版一致；补丁后回读 `00 00 80 52 C0 03 5F D6`，
+  ZIP CRC 通过，entry 数不变
+- 真实包：见 `TESTING.md`
+
+## 8. 致谢
+
+界面上「5 · 鸣谢」里是同一份名单，链接可直接点开，群号点一下复制。
+
+| 角色 | 人员 |
+|---|---|
+| 项目作者 | **xiaoli** |
+| 逆向与补丁思路 | **奕帆雨顺** |
+| 测试与反馈 | xiaoli、奕帆雨顺、银果集团、开朗的2年 |
+| 特别鸣谢 | **樱花祭喵**（为此项目提供仓库）、**银果集团**（砸壳为我们提供调试、适配机会） |
+
+- 奕帆雨顺的 B 站空间：<https://space.bilibili.com/648037057>
+- 樱花祭喵的 B 站空间：<https://space.bilibili.com/498528472/>
+- xiaoli 的 QQ 空间：<https://3946972582.qzone.qq.com/>
+- 银果集团的 B 站空间：<https://b23.tv/uLw0ctk>
+- 开朗的2年的 B 站空间：<https://b23.tv/IMDsTrm>
+- 反馈 & 交流 QQ 群：**1125588087**
+
+本界面版由原「Minecraft iOS IPA Ore UI 自动处理工具 1.0.1」重制而来，打补丁思路与三个 dylib 均来自原作者。
