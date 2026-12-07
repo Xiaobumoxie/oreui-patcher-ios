@@ -3,6 +3,7 @@
 // ever unpacking the whole archive.
 
 #import <UIKit/UIKit.h>
+#import <ImageIO/ImageIO.h>
 #import <Foundation/Foundation.h>
 
 #include <math.h>
@@ -2390,6 +2391,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
         T(@"• 全程在本机完成，不联网、不上传"),
         T(@"• 产物没有签名：越狱设备用 TrollStore 装，未越狱设备要用你自己的证书重签"),
         T(@"• 注入模式会额外放入 3 个 dylib（HyniSign 已实测可在未越狱设备登录 Xbox），重签时要连它们一起签"),
+        T(@"• 支持网易版 Minecraft（已实测；封号后果自负）"),
         T(@"• 修改游戏二进制可能违反使用条款，仅供学习研究"),
         T(@"版本"),
         info[@"CFBundleShortVersionString"] ?: @"?",
@@ -2601,6 +2603,62 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
     fprintf(stderr, "[%.0f%%] %s\n", p * 100, s.UTF8String);
 }
 @end
+
+static int runIconsFrom(const char *srcPath, const char *outDir);
+
+
+static UIImage *OPScaledIcon(UIImage *src, CGFloat px)
+{
+    CGImageRef cg = src.CGImage;
+    if (!cg) return nil;
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = CGBitmapContextCreate(NULL, (size_t)px, (size_t)px, 8, 0, cs,
+                                             kCGImageAlphaNoneSkipLast | kCGBitmapByteOrderDefault);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return nil;
+    CGContextSetRGBFillColor(ctx, 1, 1, 1, 1);
+    CGContextFillRect(ctx, CGRectMake(0, 0, px, px));
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, px, px), cg);
+    CGImageRef out = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    if (!out) return nil;
+    UIImage *img = [UIImage imageWithCGImage:out scale:1.0 orientation:UIImageOrientationUp];
+    CGImageRelease(out);
+    return img;
+}
+
+static int runIconsFrom(const char *srcPath, const char *outDir)
+{
+    NSData *data = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:srcPath]];
+    fprintf(stderr, "data=%lu err=%s\n", (unsigned long)data.length, data ? "none" : strerror(errno));
+    UIImage *src = data ? [UIImage imageWithData:data] : nil;
+    if (!src && data) {
+        CGImageSourceRef isrc = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+        if (isrc) {
+            CGImageRef cg = CGImageSourceCreateImageAtIndex(isrc, 0, NULL);
+            if (cg) { src = [UIImage imageWithCGImage:cg]; CGImageRelease(cg); }
+            CFRelease(isrc);
+        }
+    }
+    if (!src) { fprintf(stderr, "cannot load source\n"); return 1; }
+    fprintf(stderr, "source %.0fx%.0f\n", src.size.width, src.size.height);
+    int sizes[] = {29, 40, 58, 60, 76, 80, 87, 120, 152, 167, 180, 1024};
+    NSString *dir = [NSString stringWithUTF8String:outDir];
+    for (int i = 0; i < 12; i++) {
+        UIImage *img = OPScaledIcon(src, (CGFloat)sizes[i]);
+        NSData *png = img ? UIImagePNGRepresentation(img) : nil;
+        if (!png) { fprintf(stderr, "render fail %d\n", sizes[i]); return 1; }
+        NSString *out = [dir stringByAppendingPathComponent:
+                         [NSString stringWithFormat:@"icon_%d.png", sizes[i]]];
+        if (![png writeToFile:out atomically:YES]) {
+            fprintf(stderr, "write fail %s\n", out.UTF8String);
+            return 1;
+        }
+        printf("wrote icon_%d.png %lu\n", sizes[i], (unsigned long)png.length);
+    }
+    return 0;
+}
 
 static int runIcon(int argc, char *argv[])
 {
@@ -2883,6 +2941,9 @@ int main(int argc, char *argv[])
         }
         if (argc >= 2 && strcmp(argv[1], "selftest") == 0) {
             return runSelfTest();
+        }
+        if (argc >= 4 && strcmp(argv[1], "iconsfrom") == 0) {
+            return runIconsFrom(argv[2], argv[3]);
         }
         if (argc >= 3 && strcmp(argv[1], "icon") == 0) {
             return runIcon(argc, argv);

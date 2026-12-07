@@ -137,3 +137,4 @@
 "发给 TrollStore、签名工具，或存到「文件」" = "TrollStore나 서명 도구로 보내거나 파일 앱에 저장하세요";
 "注入 3 个 dylib：HyniSign 让重签后的版本也能登录 Xbox 账号（已在未越狱设备实测），HyniSwizzleFPS 解锁帧率。产物未签名，需要重签。" = "dylib 3개를 주입합니다. HyniSign 덕분에 재서명한 버전도 Xbox에 로그인됩니다(미탈옥 기기에서 실측). HyniSwizzleFPS는 프레임 제한을 해제합니다. 결과물은 서명되지 않아 재서명이 필요합니다.";
 "• 注入模式会额外放入 3 个 dylib（HyniSign 已实测可在未越狱设备登录 Xbox），重签时要连它们一起签" = "• 주입 모드는 dylib 3개를 추가합니다(HyniSign은 미탈옥 기기에서 검증됨). 재서명 시 함께 서명하세요";
+"• 支持网易版 Minecraft（已实测；封号后果自负）" = "• NetEase(중국) 버전 Minecraft 지원(실측 완료, 계정 정지 책임은 본인에게 있음)";

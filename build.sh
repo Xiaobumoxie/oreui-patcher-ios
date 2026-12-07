@@ -18,7 +18,7 @@ clang -target arm64-apple-ios12.0 \
       -fobjc-arc -O2 -Wall \
       -I "$SRC/core" \
       "$SRC/app/main.m" "$SRC/core/macho.c" "$SRC/core/zipipa.c" "$SRC/core/inject.c" \
-      -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore \
+      -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore -framework ImageIO \
       -lz \
       -o "$BUNDLE/OreUIPatcher"
 

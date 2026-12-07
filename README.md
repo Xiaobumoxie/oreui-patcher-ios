@@ -1,23 +1,11 @@
 # OreUI Patcher · iOS 原生版
 
-把桌面 / 越狱脚本版的 [OreUI_Patcher] 重写成**一个原生 iOS App**：选一个你自己砸壳的
-Minecraft IPA，它负责定位 `getTechStackForScreen`、改 8 字节、按需注入 3 个 dylib，
-再流式重打包出 `*_No_oreui.ipa`。
-
-- 支持 iOS 12.0+，iPhone（含灵动岛/折叠屏）、iPad，compact 单列 / regular 两列自适应
-- **6 种语言**：简体中文（默认）/ 繁體中文（台灣）/ 繁體中文（香港）/ English / 日本語 / 한국어；跟随系统，系统语言不在列表内时回落 **简体中文**
-- 全程离线；产物未签名，签名由你自己完成
-
-> ⚠️ 仅供学习研究。修改游戏二进制可能违反 Minecraft 使用条款；本仓库不含游戏本体、
-> 不含砸壳与签名工具。第三方内容与商标说明见 [NOTICE.md](NOTICE.md)，代码许可见 [LICENSE](LICENSE)。
-
-![手机布局](preview/layout_phone.png)
-
 把桌面/越狱脚本版 [OreUI_Patcher]（Python + 本地 Web 界面）重写成**一个原生 iOS App**：
 把你自己砸壳的 `Minecraft.ipa` 丢进 App，它负责定位 `getTechStackForScreen`、把函数头 8 字节改成
 `mov w0, #0; ret`，再流式重打包出一个 `*_No_oreui.ipa`。
 
 全程离线，不联网，产物未签名（签名交给你自己的证书）。
+国际版与**网易版**都支持（网易版为实测结果，封号风险自负）。
 
 ---
 
@@ -37,6 +25,8 @@ Minecraft IPA，它负责定位 `getTechStackForScreen`、改 8 字节、按需�
 **不做的事**：不砸壳（需要 DumpDecrypter 之类）、不签名。
 
 ## 2. 兼容性
+
+- **网易版**：支持网易版 Minecraft（已实测；**封号后果自负**）
 
 - **最低系统：iOS 12.0**（`LC_BUILD_VERSION minos 12.0`，所有 iOS 13+ API 都有 `@available` 回退）
 - **机型**：非全面屏 iPhone（SE/8，无底部安全区）、全面屏 iPhone、灵动岛机型、iPad 全系
