@@ -452,3 +452,15 @@ boot: runloop ok
 - 生成图标的弯路记一笔：在设备上用独立 CLI 画图、写文件，都被 roothide 的路径映射吞掉
   （`write` 返回成功但文件不存在，或 `Operation not permitted`）。
   最后改成纯 Node 解码 PNG → 面积平均缩放 → 重新编码，直接写工作区，稳定且可复现。
+
+## 29. 1.8.0：GitHub 入口 + 启动检查更新
+
+- 导航栏左上角新增 GitHub 图标（透明底模板图，点击打开仓库地址）。
+  - 第一个版本直接用官方 PNG，白底被模板渲染成整块蓝色方块；
+    改成「亮度转 alpha」把白底抠透明后才正常（脚本 `_probe/make_gh_icon.js`）。
+- 启动 1.5 秒后请求 `releases/latest`：
+  - 比对 `tag_name` 与 `CFBundleShortVersionString`（按 `.` 分段数值比较）
+  - 有新版弹窗：标题「发现新版本 x.y.z」，正文是清洗过 markdown 的更新日志
+  - 三个按钮：**更新**（打开资产直链）/ **此版本不再提醒**（写入 `OPSkipVersion`）/ **忽略**
+  - 命令行模式（`gOPCLI`）不联网，离屏渲染不受影响
+- `updatecheck` CLI 用于验证：`current=1.8.0 latest=v1.7.7 newer=0`，直链解析正确。

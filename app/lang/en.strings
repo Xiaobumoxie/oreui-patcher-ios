@@ -138,3 +138,7 @@
 "注入 3 个 dylib：HyniSign 让重签后的版本也能登录 Xbox 账号（已在未越狱设备实测），HyniSwizzleFPS 解锁帧率。产物未签名，需要重签。" = "Injects 3 dylibs: HyniSign lets a re-signed build sign in to Xbox (verified on a non-jailbroken device); HyniSwizzleFPS lifts the FPS cap. The output is unsigned — re-sign required.";
 "• 注入模式会额外放入 3 个 dylib（HyniSign 已实测可在未越狱设备登录 Xbox），重签时要连它们一起签" = "• Inject mode adds 3 dylibs (HyniSign verified on non-jailbroken devices) — sign them together with the app";
 "• 支持网易版 Minecraft（已实测；封号后果自负）" = "• Works with the NetEase (China) build — tested; you are responsible for any account ban";
+"发现新版本 %@" = "New version %@";
+"更新" = "Update";
+"此版本不再提醒" = "Skip this version";
+"忽略" = "Later";

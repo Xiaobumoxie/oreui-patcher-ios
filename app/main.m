@@ -147,6 +147,8 @@ static CFAbsoluteTime gOPDebugStart = 0;
 
 #define OP_GROUP_NUMBER @"1125588087"
 
+static BOOL gOPCLI = NO;   /* 命令行模式：不做联网检查 */
+
 static NSString *OPDocumentsPath(void)
 {
     NSString *d = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
@@ -1092,6 +1094,8 @@ static const CGFloat kOPDeleteWidth = 88.0;
 @property (nonatomic, strong) UIBarButtonItem *selectImageItem;
 @property (nonatomic, strong) UIBarButtonItem *selectDoneItem;
 @property (nonatomic, strong) UIBarButtonItem *refreshItem;
+@property (nonatomic, strong) UIBarButtonItem *languageItem;
+@property (nonatomic, strong) UIBarButtonItem *githubItem;
 @property (nonatomic, strong) UIView *batchBar;
 @property (nonatomic, strong) UILabel *batchLabel;
 @property (nonatomic, strong) UIButton *batchProcessButton;
@@ -1151,6 +1155,64 @@ static const CGFloat kOPDeleteWidth = 88.0;
 
 @end
 
+
+/* ------------------------------------------------------------------ */
+/* GitHub 入口 + 更新检查                                              */
+/* ------------------------------------------------------------------ */
+
+#define OP_REPO_URL   @"https://github.com/Xiaobumoxie/oreui-patcher-ios"
+#define OP_LATEST_API @"https://api.github.com/repos/Xiaobumoxie/oreui-patcher-ios/releases/latest"
+
+static UIImage *OPBarIcon(UIImage *img, CGFloat pt)
+{
+    if (!img) return nil;
+    CGFloat scale = [UIScreen mainScreen].scale;
+    UIGraphicsImageRendererFormat *f = [UIGraphicsImageRendererFormat defaultFormat];
+    f.scale = scale;
+    f.opaque = NO;
+    UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(pt, pt) format:f];
+    UIImage *out = [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        [img drawInRect:CGRectMake(0, 0, pt, pt)];
+    }];
+    return [out imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
+
+static NSInteger OPVersionComponent(NSString *v, NSUInteger idx)
+{
+    NSString *s = [v stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if ([s hasPrefix:@"v"] || [s hasPrefix:@"V"]) s = [s substringFromIndex:1];
+    NSArray *parts = [s componentsSeparatedByString:@"."];
+    if (idx >= parts.count) return 0;
+    return [parts[idx] integerValue];
+}
+
+static BOOL OPVersionIsNewer(NSString *remote, NSString *local)
+{
+    for (NSUInteger i = 0; i < 4; i++) {
+        NSInteger a = OPVersionComponent(remote, i);
+        NSInteger b = OPVersionComponent(local, i);
+        if (a > b) return YES;
+        if (a < b) return NO;
+    }
+    return NO;
+}
+
+static NSString *OPPlainReleaseNotes(NSString *markdown)
+{
+    if (!markdown.length) return @"";
+    NSMutableString *s = [markdown mutableCopy];
+    NSRegularExpression *img = [NSRegularExpression regularExpressionWithPattern:@"!\\[[^\\]]*\\]\\([^\\)]*\\)" options:0 error:nil];
+    [img replaceMatchesInString:s options:0 range:NSMakeRange(0, s.length) withTemplate:@""];
+    NSRegularExpression *link = [NSRegularExpression regularExpressionWithPattern:@"\\[([^\\]]*)\\]\\([^\\)]*\\)" options:0 error:nil];
+    [link replaceMatchesInString:s options:0 range:NSMakeRange(0, s.length) withTemplate:@"$1"];
+    NSRegularExpression *head = [NSRegularExpression regularExpressionWithPattern:@"(?m)^#{1,6}\\s*" options:0 error:nil];
+    [head replaceMatchesInString:s options:0 range:NSMakeRange(0, s.length) withTemplate:@""];
+    [s replaceOccurrencesOfString:@"**" withString:@"" options:0 range:NSMakeRange(0, s.length)];
+    [s replaceOccurrencesOfString:@"__" withString:@"" options:0 range:NSMakeRange(0, s.length)];
+    [s replaceOccurrencesOfString:@"`" withString:@"" options:0 range:NSMakeRange(0, s.length)];
+    return [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+}
+
 @implementation OPViewController
 
 - (void)viewDidLoad
@@ -1188,9 +1250,10 @@ static const CGFloat kOPDeleteWidth = 88.0;
         }
     }
     self.navigationItem.rightBarButtonItems = @[refresh, self.selecting ? self.selectDoneItem : self.selectItem];
-    self.navigationItem.leftBarButtonItem =
-        [[UIBarButtonItem alloc] initWithTitle:@"文A" style:UIBarButtonItemStylePlain
-                                        target:self action:@selector(languageTapped)];
+    self.languageItem = [[UIBarButtonItem alloc] initWithTitle:@"文A" style:UIBarButtonItemStylePlain
+                                                        target:self action:@selector(languageTapped)];
+    self.githubItem = [self githubBarItem];
+    self.navigationItem.leftBarButtonItems = @[self.languageItem, self.githubItem];
 
     self.scroll = [[UIScrollView alloc] init];
     self.scroll.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1237,6 +1300,8 @@ static const CGFloat kOPDeleteWidth = 88.0;
                                                object:nil];
     [self updateSelectItemAppearance];
     [self rescan];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ [self checkForUpdates]; });
     if ([[NSUserDefaults standardUserDefaults] boolForKey:@"OPDebugEnabled"]) {
         gOPDebugOn = YES;
         OPDebugSys(@"App 启动 · 可见文件 %lu 个 · 进程 %.0f MB", (unsigned long)self.files.count, OPResidentMB());
@@ -2271,6 +2336,99 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
     [self presentViewController:a animated:YES completion:nil];
 }
 
+
+- (UIBarButtonItem *)githubBarItem
+{
+    UIImage *logo = [UIImage imageNamed:@"GitHub"] ?: [UIImage imageNamed:@"GitHub.png"];
+    UIBarButtonItem *item;
+    if (logo) {
+        item = [[UIBarButtonItem alloc] initWithImage:OPBarIcon(logo, 22.0)
+                                                style:UIBarButtonItemStylePlain
+                                               target:self
+                                               action:@selector(openRepo)];
+    } else {
+        item = [[UIBarButtonItem alloc] initWithTitle:@"GitHub"
+                                                style:UIBarButtonItemStylePlain
+                                               target:self
+                                               action:@selector(openRepo)];
+    }
+    item.accessibilityLabel = @"GitHub";
+    return item;
+}
+
+- (void)openRepo
+{
+    OPDebugUI(@"打开仓库 %@", OP_REPO_URL);
+    [[UIApplication sharedApplication] openURL:[NSURL URLWithString:OP_REPO_URL]
+                                       options:@{}
+                             completionHandler:nil];
+}
+
+- (void)checkForUpdates
+{
+    if (gOPCLI) return;
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:OP_LATEST_API]];
+    [req setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
+    req.timeoutInterval = 15.0;
+    __weak typeof(self) weakSelf = self;
+    [[[NSURLSession sharedSession] dataTaskWithRequest:req
+                                    completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        if (err || !data) {
+            OPDebugUI(@"更新检查失败：%@", err.localizedDescription ?: @"无数据");
+            return;
+        }
+        NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+        if (![json isKindOfClass:[NSDictionary class]]) return;
+        NSString *tag = json[@"tag_name"];
+        NSString *body = [json[@"body"] isKindOfClass:[NSString class]] ? json[@"body"] : @"";
+        NSString *download = nil;
+        for (NSDictionary *a in json[@"assets"]) {
+            NSString *name = [[a[@"name"] description] lowercaseString];
+            if ([name hasSuffix:@".ipa"]) { download = a[@"browser_download_url"]; break; }
+        }
+        OPDebugUI(@"远端最新 %@", tag);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf presentUpdateForVersion:tag body:body download:download];
+        });
+    }] resume];
+}
+
+- (void)presentUpdateForVersion:(NSString *)tag body:(NSString *)body download:(NSString *)download
+{
+    if (!tag.length) return;
+    NSString *current = [[[NSBundle mainBundle] infoDictionary] objectForKey:@"CFBundleShortVersionString"] ?: @"0";
+    if (!OPVersionIsNewer(tag, current)) {
+        OPDebugUI(@"已是最新：%@（远端 %@）", current, tag);
+        return;
+    }
+    NSString *skipped = [[NSUserDefaults standardUserDefaults] stringForKey:@"OPSkipVersion"];
+    if (skipped.length && [skipped isEqualToString:tag]) {
+        OPDebugUI(@"用户选择不再提醒 %@", tag);
+        return;
+    }
+    if (self.presentedViewController) return;
+
+    NSString *notes = OPPlainReleaseNotes(body);
+    if (notes.length > 900) notes = [[notes substringToIndex:900] stringByAppendingString:@"…"];
+
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:OPF(T(@"发现新版本 %@"), tag)
+                                                              message:notes
+                                                       preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:T(@"更新") style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+        NSString *url = download.length ? download : [OP_REPO_URL stringByAppendingString:@"/releases/latest"];
+        OPDebugUI(@"打开下载 %@", url);
+        [[UIApplication sharedApplication] openURL:[NSURL URLWithString:url]
+                                           options:@{}
+                                 completionHandler:nil];
+    }]];
+    [a addAction:[UIAlertAction actionWithTitle:T(@"此版本不再提醒") style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+        [[NSUserDefaults standardUserDefaults] setObject:tag forKey:@"OPSkipVersion"];
+        OPDebugUI(@"不再提醒 %@", tag);
+    }]];
+    [a addAction:[UIAlertAction actionWithTitle:T(@"忽略") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:a animated:YES completion:nil];
+}
+
 - (void)openGroupChat
 {
     UIApplication *app = [UIApplication sharedApplication];
@@ -2368,7 +2526,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
                                               style:UIAlertActionStyleCancel
                                             handler:nil]];
     if (sheet.popoverPresentationController) {
-        sheet.popoverPresentationController.barButtonItem = self.navigationItem.leftBarButtonItem;
+        sheet.popoverPresentationController.barButtonItem = self.languageItem;
     }
     [self presentViewController:sheet animated:YES completion:nil];
 }
@@ -2908,6 +3066,7 @@ static int runCLI(const char *inPath, const char *outPath, int inject)
 int main(int argc, char *argv[])
 {
     @autoreleasepool {
+        gOPCLI = (argc > 1);
         if (getenv("OP_BOOT")) {
             fprintf(stderr, "boot: start\n"); fflush(stderr);
             OPAppDelegate *d = [[OPAppDelegate alloc] init];
@@ -2941,6 +3100,32 @@ int main(int argc, char *argv[])
         }
         if (argc >= 2 && strcmp(argv[1], "selftest") == 0) {
             return runSelfTest();
+        }
+        if (argc >= 2 && strcmp(argv[1], "updatecheck") == 0) {
+            NSString *cur = [[[NSBundle mainBundle] infoDictionary] objectForKey:@"CFBundleShortVersionString"] ?: @"0";
+            __block BOOL done = NO;
+            NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:OP_LATEST_API]];
+            [req setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
+            [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+                if (err || !data) { fprintf(stderr, "fetch failed: %s\n", err.localizedDescription.UTF8String); done = YES; return; }
+                NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+                NSString *tag = j[@"tag_name"] ?: @"?";
+                NSString *dl = nil;
+                for (NSDictionary *a in j[@"assets"]) {
+                    if ([[a[@"name"] description].lowercaseString hasSuffix:@".ipa"]) { dl = a[@"browser_download_url"]; break; }
+                }
+                printf("current=%s latest=%s newer=%d\n", cur.UTF8String, tag.UTF8String,
+                       (int)OPVersionIsNewer(tag, cur));
+                printf("download=%s\n", dl.length ? dl.UTF8String : "(none)");
+                NSString *notes = OPPlainReleaseNotes(j[@"body"] ?: @"");
+                printf("notes(%lu)=%.120s\n", (unsigned long)notes.length, notes.UTF8String);
+                done = YES;
+            }] resume];
+            NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:20];
+            while (!done && [limit timeIntervalSinceNow] > 0) {
+                [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+            }
+            return done ? 0 : 1;
         }
         if (argc >= 4 && strcmp(argv[1], "iconsfrom") == 0) {
             return runIconsFrom(argv[2], argv[3]);

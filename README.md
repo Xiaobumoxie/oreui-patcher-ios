@@ -27,6 +27,8 @@
 ## 2. 兼容性
 
 - **网易版**：支持网易版 Minecraft（已实测；**封号后果自负**）
+- **GitHub 入口**：导航栏左上角图标，点开直达仓库
+- **启动检查更新**：读取 GitHub Releases 最新版本，有新版弹更新日志，可选「更新 / 此版本不再提醒 / 忽略」
 
 - **最低系统：iOS 12.0**（`LC_BUILD_VERSION minos 12.0`，所有 iOS 13+ API 都有 `@available` 回退）
 - **机型**：非全面屏 iPhone（SE/8，无底部安全区）、全面屏 iPhone、灵动岛机型、iPad 全系
