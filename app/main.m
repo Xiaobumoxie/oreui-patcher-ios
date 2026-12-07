@@ -107,7 +107,7 @@ static NSString *OPResolvedLang(void)
         if ([lang hasPrefix:@"ko"]) return @"ko";
         if ([lang hasPrefix:@"en"]) return @"en";
     }
-    return @"en";
+    return @"zh-Hans";   /* 默认简体中文 */
 }
 
 static void OPLoadLanguage(void)
@@ -143,6 +143,8 @@ static NSString *OPF(NSString *zhFmt, ...)
 static BOOL gOPDebugOn = NO;
 static NSString *gOPDebugPath = nil;
 static CFAbsoluteTime gOPDebugStart = 0;
+
+#define OP_GROUP_NUMBER @"1125588087"
 
 static NSString *OPDocumentsPath(void)
 {
@@ -2259,7 +2261,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
 
 - (void)copyGroupNumber
 {
-    UIPasteboard.generalPasteboard.string = @"1125588087";
+    UIPasteboard.generalPasteboard.string = OP_GROUP_NUMBER;
     OPDebugUI(@"已复制交流群号");
     UIAlertController *a = [UIAlertController alertControllerWithTitle:T(@"已复制群号 1125588087")
                                                               message:T(@"没检测到 QQ，群号已复制")
@@ -2272,7 +2274,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
 {
     UIApplication *app = [UIApplication sharedApplication];
     NSURL *group = [NSURL URLWithString:
-        @"mqqapi://card/show_pslcard?src_type=internal&source=sharecard&version=1&uin=1125588087&card_type=group"];
+        [NSString stringWithFormat:@"mqqapi://card/show_pslcard?src_type=internal&version=1&uin=%@&card_type=group&source=qrcode", OP_GROUP_NUMBER]];
     if (group && [app canOpenURL:group]) {
         OPDebugUI(@"打开 QQ 群卡片");
         [app openURL:group options:@{} completionHandler:nil];
