@@ -2568,9 +2568,9 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
     info.spacing = 10.0;
 
     NSArray<OPLinkRow *> *links = @[
-        [self creditsRow:@"奕帆雨顺的 B 站空间" url:@"https://space.bilibili.com/648037057"
+        [self creditsRow:@"奕帆雨顺的 B 站空间" url:@"https://space.bilibili.com/498528472/"
                   action:@selector(openCreditsLink:)],
-        [self creditsRow:@"樱花祭喵的 B 站空间" url:@"https://space.bilibili.com/498528472/"
+        [self creditsRow:@"樱花祭喵的 B 站空间" url:@"https://space.bilibili.com/648037057"
                   action:@selector(openCreditsLink:)],
         [self creditsRow:@"xiaoli 的 QQ 空间" url:@"https://3946972582.qzone.qq.com/"
                   action:@selector(openCreditsLink:)],

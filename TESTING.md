@@ -476,3 +476,10 @@ boot: runloop ok
 - 更新提示从 `UIAlertController` 换成可滚动的 `OPUpdateSheet`：长更新日志不再被裁切，三个按钮同样保留。
 - 「关于」的格式化字符串少了一个 `%@`（加网易版那条后）已修正。
 - 项目作者改为「xiaoli、银果集团」（按需求不写进更新日志）。
+
+## 31. 1.8.2：鸣谢链接纠正
+
+- 奕帆雨顺 / 樱花祭喵 两个人的 B 站空间链接放反了，已互换：
+- 奕帆雨顺 → <https://space.bilibili.com/498528472/>
+- 樱花祭喵 → <https://space.bilibili.com/648037057>
+- README 同步。

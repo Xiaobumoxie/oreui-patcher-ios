@@ -138,8 +138,8 @@ OreUIPatcher locate ./minecraftpe                   # 只定位，不写文件
 | 测试与反馈 | xiaoli、奕帆雨顺、银果集团、开朗的2年 |
 | 特别鸣谢 | **樱花祭喵**（为此项目提供仓库）、**银果集团**（砸壳为我们提供调试、适配机会） |
 
-- 奕帆雨顺的 B 站空间：<https://space.bilibili.com/648037057>
-- 樱花祭喵的 B 站空间：<https://space.bilibili.com/498528472/>
+- 奕帆雨顺的 B 站空间：<https://space.bilibili.com/498528472/>
+- 樱花祭喵的 B 站空间：<https://space.bilibili.com/648037057>
 - xiaoli 的 QQ 空间：<https://3946972582.qzone.qq.com/>
 - 银果集团的 B 站空间：<https://b23.tv/uLw0ctk>
 - 开朗的2年的 B 站空间：<https://b23.tv/IMDsTrm>
