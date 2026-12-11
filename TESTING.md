@@ -504,4 +504,4 @@ boot: runloop ok
   - 한국어：OreUI 리무버
 - App 内大标题走 `T(@"去OreUI打包")`，跟随**应用内**的「文A」切换；
   两套语言来源不同是 iOS 的正常行为（桌面名跟系统，App 内文案跟应用设置）。
-- 验证：`OP_LANG=en` 离屏渲染，标题显示 “OreUI Remover”。
+- 验证：`OP_LANG=en` 离屏渲染，标题显示 “OreUI Patcher”（英文名最终保留原名）。
