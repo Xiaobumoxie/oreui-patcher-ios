@@ -483,3 +483,25 @@ boot: runloop ok
 - 奕帆雨顺 → <https://space.bilibili.com/498528472/>
 - 樱花祭喵 → <https://space.bilibili.com/648037057>
 - README 同步。
+
+## 32. 1.9.0：改名 + 分享导入入口
+
+- 应用名改为 **「去OreUI打包」**：`CFBundleDisplayName` / `CFBundleName` 与导航大标题一起改，
+分享面板里也会显示这个名字。
+- 导入区新增 **「从其他 App 分享导入」** 行（列表行样式），点开说明分享导入的三步流程：
+「文件」里长按 .ipa → 分享 → 选「去OreUI打包」；导入后自动选中。
+之前只有「从「文件」选择 IPA」一个入口，容易让人以为只能点选。
+- 新文案进 6 种语言。
+
+## 33. 1.9.0（续）：应用名本地化
+
+- 之前 `CFBundleDisplayName` 写死中文，桌面图标在任何系统语言下都是「去OreUI打包」。
+- 新增 `app/lproj/<lang>.lproj/InfoPlist.strings`（zh-Hans / zh-Hant / zh-HK / en / ja / ko），
+  `build.sh` 会把它们拷进 bundle，系统按**系统语言**显示：
+  - 简体/繁體/香港：去OreUI打包
+  - English：OreUI Patcher（按作者要求保留原名）
+  - 日本語：OreUI リムーバー
+  - 한국어：OreUI 리무버
+- App 内大标题走 `T(@"去OreUI打包")`，跟随**应用内**的「文A」切换；
+  两套语言来源不同是 iOS 的正常行为（桌面名跟系统，App 内文案跟应用设置）。
+- 验证：`OP_LANG=en` 离屏渲染，标题显示 “OreUI Remover”。

@@ -1,4 +1,6 @@
-# OreUI Patcher · iOS 原生版
+# 去OreUI打包 · iOS 原生版
+
+应用名叫**「去OreUI打包」**：简体/繁體显示中文名，English 显示 **OreUI Remover**，日本語 **OreUI リムーバー**，한국어 **OreUI 리무버**（桌面名跟系统语言，App 内标题跟「文A」）。
 
 把桌面/越狱脚本版 [OreUI_Patcher]（Python + 本地 Web 界面）重写成**一个原生 iOS App**：
 把你自己砸壳的 `Minecraft.ipa` 丢进 App，它负责定位 `getTechStackForScreen`、把函数头 8 字节改成
@@ -27,6 +29,8 @@
 ## 2. 兼容性
 
 - **网易版**：支持网易版 Minecraft（已实测；**封号后果自负**）
+- **两种导入方式**：点投放区从「文件」选，或在「文件」里长按 IPA → 分享 → 选「去OreUI打包」，
+  导入区里有「从其他 App 分享导入」入口说明具体步骤
 - **GitHub 入口**：导航栏左上角图标，点开直达仓库
 - **启动检查更新**：读取 GitHub Releases 最新版本，有新版弹更新日志，可选「更新 / 此版本不再提醒 / 忽略」
 

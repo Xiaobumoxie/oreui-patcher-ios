@@ -38,6 +38,7 @@ ICONS="$SRC/app/icons"
 [ -f "$ICONS/icon_80.png" ]  && cp "$ICONS/icon_80.png"  "$BUNDLE/AppIcon40x40@2x.png"
 [ -f "$ICONS/icon_1024.png" ] && cp "$ICONS/icon_1024.png" "$BUNDLE/AppIcon1024.png"
 [ -f "$ICONS/github.png" ] && cp "$ICONS/github.png" "$BUNDLE/GitHub.png"
+for d in "$SRC/app/lproj/"*.lproj; do [ -d "$d" ] && cp -R "$d" "$BUNDLE/"; done
 
 echo "== languages =="
 rm -rf "$BUNDLE/Langs"

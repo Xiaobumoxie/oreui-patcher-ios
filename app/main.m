@@ -1010,7 +1010,7 @@ static const CGFloat kOPDeleteWidth = 88.0;
     _titleLabel = OPLabel(@"从「文件」选择 IPA", OPFont(UIFontTextStyleSubheadline, UIFontWeightSemibold),
                           OPAccentColor());
     _titleLabel.textAlignment = NSTextAlignmentCenter;
-    _hintLabel = OPLabel(@"也可以把 .ipa 放进「文件」App 里本应用的文件夹", OPFont(UIFontTextStyleCaption1, UIFontWeightRegular),
+    _hintLabel = OPLabel(@"也可以把 .ipa 放进「文件」里本应用的文件夹，或长按 IPA 分享到本应用", OPFont(UIFontTextStyleCaption1, UIFontWeightRegular),
                          OPSecondaryLabelColor());
     _hintLabel.textAlignment = NSTextAlignmentCenter;
 
@@ -1319,7 +1319,7 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
 - (void)viewDidLoad
 {
     [super viewDidLoad];
-    self.title = @"OreUI Patcher";
+    self.title = T(@"去OreUI打包");
     self.view.backgroundColor = OPGroupedBG();
     self.logText = [NSMutableString string];
     self.customBundleID = [[NSUserDefaults standardUserDefaults] stringForKey:@"OPBundleID"];
@@ -1525,7 +1525,23 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
                               OPSecondaryLabelColor());
     [self.fileList addArrangedSubview:self.emptyLabel];
 
-    UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:@[head, self.dropZone, self.fileList]];
+    UIButton *info = [UIButton buttonWithType:UIButtonTypeSystem];
+    if (@available(iOS 13.0, *)) {
+        [info setImage:[UIImage systemImageNamed:@"info.circle"] forState:UIControlStateNormal];
+    } else {
+        [info setTitle:@"?" forState:UIControlStateNormal];
+    }
+    [info addTarget:self action:@selector(showShareImportHelp) forControlEvents:UIControlEventTouchUpInside];
+    [info setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    info.accessibilityLabel = T(@"从其他 App 分享导入");
+
+    UIStackView *headRow = [[UIStackView alloc] initWithArrangedSubviews:@[head, info]];
+    headRow.axis = UILayoutConstraintAxisHorizontal;
+    headRow.spacing = 8.0;
+    headRow.alignment = UIStackViewAlignmentCenter;
+
+    UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:
+                        @[headRow, self.dropZone, self.fileList]];
     box.axis = UILayoutConstraintAxisVertical;
     box.spacing = 12.0;
     return OPCard(box);
@@ -2455,6 +2471,16 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
     }
     item.accessibilityLabel = @"GitHub";
     return item;
+}
+
+- (void)showShareImportHelp
+{
+    NSString *msg = T(@"在「文件」App 里长按 .ipa → 点「分享」→ 在列表里选「去OreUI打包」。\n\n导入后会自动选中它，回到这里点「开始处理」就行。");
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:T(@"从其他 App 分享导入")
+                                                              message:msg
+                                                       preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:T(@"好") style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:a animated:YES completion:nil];
 }
 
 - (void)openRepo
