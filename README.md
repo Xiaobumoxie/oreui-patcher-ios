@@ -1,6 +1,13 @@
 # 去OreUI打包 · iOS 原生版
 
-应用名叫**「去OreUI打包」**：简体/繁體显示中文名，English 显示 **OreUI Remover**，日本語 **OreUI リムーバー**，한국어 **OreUI 리무버**（桌面名跟系统语言，App 内标题跟「文A」）。
+应用名：
+
+- 简体中文 / 繁體中文（台灣 · 香港）：去OreUI打包
+- English：OreUI Patcher
+- 日本語：OreUI リムーバー
+- 한국어：OreUI 리무버
+
+桌面名跟随**系统语言**，App 内标题跟随**「文A」**。
 
 把桌面/越狱脚本版 [OreUI_Patcher]（Python + 本地 Web 界面）重写成**一个原生 iOS App**：
 把你自己砸壳的 `Minecraft.ipa` 丢进 App，它负责定位 `getTechStackForScreen`、把函数头 8 字节改成
@@ -42,7 +49,7 @@
 - **多语言**：简体中文 / 繁體中文（台灣）/ 繁體中文（香港）/ English / 日本語 / 한국어，右上角「文A」随时切换，也可以跟随系统；日志和错误提示一起翻译
 - **鸣谢**：底部「4 · 鸣谢」卡片列出原作者与贡献者，点「关于」看使用条款提示
 - **改包名 + 常用包名**：处理页有「包名：原包名」按钮，填一个新 Bundle ID（如 `com.you.minecraft`）就能和 App Store 版 Minecraft 共存；留空则保持原包名。主 Info.plist 与 PlugIns/*.appex 的 ID 会一起改。填过的 ID 会记进「常用包名」（最多 5 个，最近优先），再点按钮直接挑，支持一键清除
-- **分享导入**：声明了 `com.apple.itunes.ipa` 文档类型，在「文件」里长按 IPA → 分享，可以直接分享到 OreUI Patcher；App 收到后会复制进自己的目录并自动选中
+- **分享导入**：声明了 `com.apple.itunes.ipa` 文档类型，在「文件」里长按 IPA → 分享，可以直接分享到本应用（中文系统显示「去OreUI打包」，英文系统显示 OreUI Patcher）；App 收到后会复制进自己的目录并自动选中
 - **批量选择**：右上角「选择」进入多选，底部条可以「处理选中」（顺序跑，跳过已处理产物）或「删除选中」
 - **自适应布局**：compact 单列、regular 两列（iPad / 折叠屏展开 / 分屏），跟随尺寸类实时重排
 - **侧滑删除**：列表项左滑露出红色「删除」，点一下就把这个 IPA（导入的或产物）从 App 里删掉；同时只允许一行展开，处理过程中禁止删除
@@ -102,7 +109,7 @@ clang -target arm64-apple-ios12.0 -isysroot "$SDK" -fobjc-arc -O2 \
 ## 6. 怎么用
 
 1. 打开 App，点「从「文件」中选择 IPA…」，直接选你砸壳好的 `Minecraft.ipa`
-   （也可以先把 .ipa 放进「文件」App → 我的 iPhone/iPad → **OreUI Patcher**，再点右上角刷新）
+   （也可以先把 .ipa 放进「文件」App → 我的 iPhone/iPad → **去OreUI打包**（英文系统为 OreUI Patcher），再点右上角刷新）
 2. 选「处理模式」：
    - **仅去 OreUI**：只改 8 字节，产物 `*_No_oreui.ipa`
    - **去 OreUI + 注入**：额外注入 3 个 dylib，产物 `*_No_oreui_all.ipa`。
