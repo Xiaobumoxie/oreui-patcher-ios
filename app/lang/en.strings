@@ -158,3 +158,5 @@
 "在「文件」App 里长按 .ipa → 点「分享」→ 在列表里选「去OreUI打包」。\n\n导入后会自动选中它，回到这里点「开始处理」就行。" = "In the Files app, touch and hold the .ipa → Share → choose “去OreUI打包” in the list.\n\nIt is imported and selected automatically — come back here and tap “Start”.";
 "也可以把 .ipa 放进「文件」里本应用的文件夹，或长按 IPA 分享到本应用" = "Or drop the .ipa into this app's folder in Files, or long-press the IPA and share it here";
 "去OreUI打包" = "OreUI Patcher";
+"分享" = "Share";
+"导入失败" = "Import failed";

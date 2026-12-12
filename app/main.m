@@ -264,7 +264,7 @@ static NSString *OPEnvironmentSummary(void)
 }
 /* 「用…打开 / 分享」进来的文件会被 iOS 先放进 Documents/Inbox，
    我们用完（复制到 Documents）后要把这份原件清掉，否则会一直躺着占空间。 */
-static void OPCleanInbox(NSTimeInterval olderThan)
+static void OPCleanInbox(NSTimeInterval olderThan, NSSet<NSString *> *exclude)
 {
     NSString *docs = OPDocumentsPath();
     NSString *inbox = [docs stringByAppendingPathComponent:@"Inbox"];
@@ -273,6 +273,7 @@ static void OPCleanInbox(NSTimeInterval olderThan)
     NSDate *now = [NSDate date];
     for (NSString *name in items) {
         NSString *path = [inbox stringByAppendingPathComponent:name];
+        if (exclude && [exclude containsObject:path]) continue;   /* 正在导入，别动 */
         NSDictionary *attrs = [fm attributesOfItemAtPath:path error:NULL];
         NSDate *mtime = attrs[NSFileModificationDate];
         if (olderThan > 0 && mtime && [now timeIntervalSinceDate:mtime] < olderThan) continue;
@@ -749,6 +750,7 @@ static const NSInteger OPInjectModeIndex = 1;
 @property (nonatomic, strong) UILabel *subLabel;
 @property (nonatomic, strong) UILabel *checkLabel;
 @property (nonatomic, copy) void (^onDelete)(OPFileRow *row);
+@property (nonatomic, copy) void (^onShare)(OPFileRow *row);
 @property (nonatomic, copy) void (^onWillOpen)(OPFileRow *row);
 @property (nonatomic, assign) BOOL swipeOpen;
 @property (nonatomic, assign) BOOL swipeEnabled;
@@ -757,14 +759,18 @@ static const NSInteger OPInjectModeIndex = 1;
 - (void)setSelectionCircleStyle:(BOOL)circle;
 - (void)closeSwipeAnimated:(BOOL)animated;
 - (void)openSwipeForPreview;
+- (void)settleTo:(CGFloat)target animated:(BOOL)animated;
 @end
 
-static const CGFloat kOPDeleteWidth = 88.0;
+static const CGFloat kOPDeleteWidth = 56.0;
+static const CGFloat kOPShareWidth  = 56.0;
+static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
 
 @implementation OPFileRow
 {
     UIView   *_content;
     UIButton *_deleteButton;
+    UIButton *_shareButton;
     CGFloat   _offset;
     CGFloat   _panStart;
 }
@@ -788,6 +794,18 @@ static const CGFloat kOPDeleteWidth = 88.0;
     [_deleteButton addTarget:self action:@selector(deleteTapped)
             forControlEvents:UIControlEventTouchUpInside];
     [self addSubview:_deleteButton];
+
+    _shareButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    _shareButton.translatesAutoresizingMaskIntoConstraints = NO;
+    _shareButton.backgroundColor = OPAccentColor();
+    [_shareButton setTitle:T(@"分享") forState:UIControlStateNormal];
+    [_shareButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    _shareButton.titleLabel.font = OPFont(UIFontTextStyleBody, UIFontWeightSemibold);
+    _shareButton.clipsToBounds = YES;
+    _shareButton.hidden = YES;
+    [_shareButton addTarget:self action:@selector(shareTapped)
+           forControlEvents:UIControlEventTouchUpInside];
+    [self addSubview:_shareButton];
 
     _content = [[UIView alloc] init];
     _content.translatesAutoresizingMaskIntoConstraints = NO;
@@ -820,6 +838,11 @@ static const CGFloat kOPDeleteWidth = 88.0;
         [_deleteButton.topAnchor constraintEqualToAnchor:self.topAnchor],
         [_deleteButton.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
         [_deleteButton.widthAnchor constraintEqualToConstant:kOPDeleteWidth],
+
+        [_shareButton.trailingAnchor constraintEqualToAnchor:_deleteButton.leadingAnchor],
+        [_shareButton.topAnchor constraintEqualToAnchor:self.topAnchor],
+        [_shareButton.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
+        [_shareButton.widthAnchor constraintEqualToConstant:kOPShareWidth],
 
         [text.leadingAnchor constraintEqualToAnchor:_content.leadingAnchor],
         [text.topAnchor constraintEqualToAnchor:_content.topAnchor constant:12],
@@ -862,21 +885,26 @@ static const CGFloat kOPDeleteWidth = 88.0;
         case UIGestureRecognizerStateBegan:
             _panStart = _offset;
             _deleteButton.hidden = NO;      /* 跟着手指一起出来，不要等松手才出现 */
+            self.checkLabel.hidden = YES;
             [self cancelTrackingWithEvent:nil];
             if (self.onWillOpen) self.onWillOpen(self);
             break;
         case UIGestureRecognizerStateChanged: {
             CGFloat dx = [gesture translationInView:self].x;
             CGFloat off = _panStart - dx;
-            off = MAX(0.0, MIN(kOPDeleteWidth, off));
+            off = MAX(0.0, MIN(kOPSwipeTotal, off));
             _offset = off;
+            _shareButton.hidden = (off <= kOPDeleteWidth + 0.5);
             _content.transform = CGAffineTransformMakeTranslation(-off, 0);
             break;
         }
         default: {
             CGFloat vx = [gesture velocityInView:self].x;
-            BOOL open = (_offset > kOPDeleteWidth * 0.5) || (vx < -300.0);
-            [self setOpen:open animated:YES];
+            CGFloat target = 0.0;
+            if (vx < -300.0) target = kOPSwipeTotal;
+            else if (_offset >= kOPSwipeTotal * 0.75) target = kOPSwipeTotal;
+            else if (_offset >= kOPDeleteWidth * 0.45) target = kOPDeleteWidth;
+            [self settleTo:target animated:YES];
             break;
         }
     }
@@ -884,14 +912,22 @@ static const CGFloat kOPDeleteWidth = 88.0;
 
 - (void)setOpen:(BOOL)open animated:(BOOL)animated
 {
+    [self settleTo:(open ? kOPSwipeTotal : 0.0) animated:animated];
+}
+
+- (void)settleTo:(CGFloat)target animated:(BOOL)animated
+{
+    BOOL open = target > 0.0;
     self.swipeOpen = open;
-    _offset = open ? kOPDeleteWidth : 0.0;
-    if (open) _deleteButton.hidden = NO;
+    self.checkLabel.hidden = open;
+    _offset = target;
+    if (open) { _deleteButton.hidden = NO; }
+    _shareButton.hidden = (target < kOPSwipeTotal - 0.5);
     void (^apply)(void) = ^{
         self->_content.transform = CGAffineTransformMakeTranslation(-self->_offset, 0);
     };
     void (^done)(BOOL) = ^(BOOL finished) {
-        if (!open) self->_deleteButton.hidden = YES;
+        if (!open) { self->_deleteButton.hidden = YES; self->_shareButton.hidden = YES; }
     };
     if (animated) {
         [UIView animateWithDuration:0.24 delay:0
@@ -912,6 +948,12 @@ static const CGFloat kOPDeleteWidth = 88.0;
 {
     if (!self.swipeOpen && _offset == 0.0) return;
     [self setOpen:NO animated:animated];
+}
+
+- (void)shareTapped
+{
+    [self setOpen:NO animated:NO];
+    if (self.onShare) self.onShare(self);
 }
 
 - (void)deleteTapped
@@ -1071,8 +1113,6 @@ static const CGFloat kOPDeleteWidth = 88.0;
 @property (nonatomic, strong) UIProgressView *progress;
 @property (nonatomic, strong) UITextView *logView;
 @property (nonatomic, strong) UIButton *startButton;
-@property (nonatomic, strong) UIButton *shareButton;
-@property (nonatomic, strong) UILabel *shareHint;
 @property (nonatomic, strong) OPDropZone *dropZone;
 @property (nonatomic, strong) OPSettingRow *bundleIDRow;
 @property (nonatomic, strong) UISegmentedControl *modeControl;
@@ -1567,11 +1607,6 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
                forControlEvents:UIControlEventTouchUpInside];
 
     self.startButton = [self filledButton:@"开始处理" action:@selector(startTapped)];
-    self.shareButton = [self borderedButton:@"用其他 App 打开" action:@selector(shareTapped)];
-    self.shareHint = OPLabel(@"发给 TrollStore、签名工具，或存到「文件」", OPFont(UIFontTextStyleCaption1, UIFontWeightRegular),
-                             OPSecondaryLabelColor());
-    self.shareHint.hidden = YES;
-    self.shareButton.hidden = YES;
 
     self.progress = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
     self.progress.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1588,7 +1623,7 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
 
     UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:
                         @[head, self.modeControl, self.modeHint, [self hairline], self.bundleIDRow,
-                          self.startButton, self.progress, self.statusLabel, self.shareButton, self.shareHint]];
+                          self.startButton, self.progress, self.statusLabel]];
     box.axis = UILayoutConstraintAxisVertical;
     box.spacing = 12.0;
     [self updateModeHint];
@@ -1710,8 +1745,8 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
 {
     BOOL inject = (self.modeControl.selectedSegmentIndex == OPInjectModeIndex);
     self.modeHint.text = inject
-        ? T(@"注入 3 个 dylib：HyniSign 让重签后的版本也能登录 Xbox 账号（已在未越狱设备实测），HyniSwizzleFPS 解锁帧率。产物未签名，需要重签。")
-        : T(@"只改 8 字节，不注入任何文件。产物未签名，越狱设备可用 TrollStore 装，未越狱设备需要重签。");
+        ? T(@"注入 3 个 dylib：HyniSign 让重签后的版本也能登录 Xbox 账号（已在未越狱设备实测），HyniSwizzleFPS 解锁帧率。产物未签名，用你的证书重签即可安装。")
+        : T(@"只改 8 字节，不注入任何文件。产物未签名，用你的证书重签即可安装（Sideloadly / AltStore / ESign）。");
 }
 
 - (UIView *)buildLogCard
@@ -1874,6 +1909,12 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
             __weak typeof(self) weakSelf = self;
             row.onWillOpen = ^(OPFileRow *r) { [weakSelf closeOtherRowsExcept:r]; };
             row.onDelete = ^(OPFileRow *r) { [weakSelf deleteRow:r]; };
+            row.onShare = ^(OPFileRow *r) {
+                NSInteger idx = [weakSelf.rows indexOfObject:r];
+                if (idx != NSNotFound && idx < (NSInteger)weakSelf.files.count) {
+                    [weakSelf sharePath:weakSelf.files[idx] fromRow:r];
+                }
+            };
             row.accessibilityLabel = row.titleLabel.text;
             [self.fileList addArrangedSubview:row];
             [self.rows addObject:row];
@@ -2247,8 +2288,6 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
     if (self.busy || self.selecting || self.selectedPath.length == 0) return;
     for (OPFileRow *r in self.rows) [r closeSwipeAnimated:NO];
     self.busy = YES;
-    self.shareButton.hidden = YES;
-    self.shareHint.hidden = YES;
     self.progress.hidden = NO;
     self.progress.progress = 0.0;
     [self.logText setString:@""];
@@ -2285,8 +2324,6 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
             self.busy = NO;
             if (out) {
                 self.lastOutput = out;
-                self.shareButton.hidden = NO;
-                self.shareHint.hidden = NO;
                 OPDebugUI(@"单文件完成 → %@", out.lastPathComponent);
                 self.statusLabel.text = OPF(@"完成：%@", out.lastPathComponent);
                 [self appendLog:@"处理完成 ✓"];
@@ -2318,15 +2355,17 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
     if (keep) { self.selectedPath = keep; [self syncSelection]; }
 }
 
-- (void)shareTapped
+- (void)sharePath:(NSString *)path fromRow:(OPFileRow *)row
 {
-    if (self.lastOutput.length == 0) return;
-    NSURL *url = [NSURL fileURLWithPath:self.lastOutput];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) return;
+    OPDebugUI(@"分享 %@", path.lastPathComponent);
+    NSURL *url = [NSURL fileURLWithPath:path];
     UIActivityViewController *vc = [[UIActivityViewController alloc] initWithActivityItems:@[url]
-                                                                     applicationActivities:nil];
+                                                                    applicationActivities:nil];
     if (vc.popoverPresentationController) {
-        vc.popoverPresentationController.sourceView = self.shareButton;
-        vc.popoverPresentationController.sourceRect = self.shareButton.bounds;
+        vc.popoverPresentationController.sourceView = row ?: self.view;
+        vc.popoverPresentationController.sourceRect = row ? row.bounds
+            : CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
     }
     [self presentViewController:vc animated:YES completion:nil];
 }
@@ -2673,10 +2712,11 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
 - (void)showAbout
 {
     NSDictionary *info = [[NSBundle mainBundle] infoDictionary];
-    NSString *msg = [NSString stringWithFormat:@"%@\n\n%@\n%@\n%@\n%@\n%@\n\n%@ %@ (%@)",
+    NSString *msg = [NSString stringWithFormat:@"%@\n\n%@\n%@\n%@\n%@\n%@\n%@\n\n%@ %@ (%@)",
         T(@"把你砸壳的 Minecraft IPA 打上「去掉 Ore UI」补丁，再重新打包。"),
         T(@"• 全程在本机完成，不联网、不上传"),
-        T(@"• 产物没有签名：越狱设备用 TrollStore 装，未越狱设备要用你自己的证书重签"),
+        T(@"• 不需要越狱：在未越狱的 iPhone / iPad 上用你自己的证书重签后即可安装"),
+        T(@"• 已装 TrollStore 的设备，也可以直接安装这个未签名包"),
         T(@"• 注入模式会额外放入 3 个 dylib（HyniSign 已实测可在未越狱设备登录 Xbox），重签时要连它们一起签"),
         T(@"• 支持网易版 Minecraft（已实测；封号后果自负）"),
         T(@"• 修改游戏二进制可能违反使用条款，仅供学习研究"),
@@ -2743,10 +2783,17 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
 @interface OPAppDelegate : UIResponder <UIApplicationDelegate>
 @property (nonatomic, strong) UIWindow *window;
 @property (nonatomic, copy) NSString *lastImportSignature;
+@property (nonatomic, strong) NSMutableSet<NSString *> *activeImports;
 @property (nonatomic, assign) CFAbsoluteTime lastImportTime;
 @end
 
 @implementation OPAppDelegate
+
+- (NSMutableSet<NSString *> *)activeImports
+{
+    if (!_activeImports) _activeImports = [NSMutableSet set];
+    return _activeImports;
+}
 
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions
 {
@@ -2757,6 +2804,8 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
     }
 
     OPDebugSys(@"didFinishLaunching · %@", OPEnvironmentSummary());
+    OPDebugSys(@"launchOptions keys=%@", launchOptions.allKeys);
+    OPDebugSys(@"launchURL=%@", launchOptions[UIApplicationLaunchOptionsURLKey]);
 
     self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
 
@@ -2770,8 +2819,10 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        OPCleanInbox(60.0);
+        OPCleanInbox(600.0, self.activeImports);
     });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ [self importPendingInboxFiles]; });
 
     NSURL *launchURL = launchOptions[UIApplicationLaunchOptionsURLKey];
     if (launchURL.isFileURL) {
@@ -2791,7 +2842,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
 - (void)applicationWillEnterForeground:(UIApplication *)application
 {
     OPDebugSys(@"回到前台 · 进程 %.0f MB", OPResidentMB());
-    OPCleanInbox(60.0);
+    [self importPendingInboxFiles];
 }
 
 - (void)applicationDidReceiveMemoryWarning:(UIApplication *)application
@@ -2801,6 +2852,17 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
 
 - (BOOL)application:(UIApplication *)app openURL:(NSURL *)url
             options:(NSDictionary<UIApplicationOpenURLOptionsKey, id> *)options
+{
+    OPDebugSys(@"openURL %@ file=%d options=%@", url, (int)url.isFileURL, options);
+    if (!url.isFileURL) return NO;
+    [self importURL:url];
+    return YES;
+}
+
+- (BOOL)application:(UIApplication *)application
+            openURL:(NSURL *)url
+  sourceApplication:(NSString *)sourceApplication
+         annotation:(id)annotation
 {
     if (!url.isFileURL) return NO;
     [self importURL:url];
@@ -2816,7 +2878,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
 
 - (void)importURL:(NSURL *)url
 {
-    BOOL scoped = [url startAccessingSecurityScopedResource];
+    if (!url.isFileURL) return;
     NSFileManager *fm = [NSFileManager defaultManager];
     NSString *docs = OPDocumentsPath();
     NSString *inbox = [docs stringByAppendingPathComponent:@"Inbox"];
@@ -2827,6 +2889,16 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
 
     NSDictionary *srcAttrs = [fm attributesOfItemAtPath:url.path error:NULL];
     unsigned long long srcSize = [srcAttrs[NSFileSize] unsignedLongLongValue];
+    if (!srcAttrs) {
+        /* File Provider 的原始 URL 常常读不到属性（无权限）；只要同名文件已在，就当已导入 */
+        NSString *maybe = [docs stringByAppendingPathComponent:name];
+        if ([fm fileExistsAtPath:maybe]) {
+            OPDebug(@"源不可读但同名文件已存在，忽略：%@", name);
+            if ([url.path hasPrefix:inbox]) [fm removeItemAtPath:url.path error:NULL];
+            [[NSNotificationCenter defaultCenter] postNotificationName:@"OPImportedFile" object:maybe];
+            return;
+        }
+    }
     OPDebugIO(@"收到分享文件 %@ · %.1f MB · 来源=%@", name, srcSize / 1048576.0,
               [url.path hasPrefix:inbox] ? @"Inbox" : url.path);
 
@@ -2838,43 +2910,121 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
         (now - self.lastImportTime) < 10.0) {
         OPDebugWarn(@"忽略重复投递：%@（%.1f s 内第二次）", name, now - self.lastImportTime);
         if ([url.path hasPrefix:inbox]) [fm removeItemAtPath:url.path error:NULL];
-        if (scoped) [url stopAccessingSecurityScopedResource];
         return;
     }
     self.lastImportSignature = signature;
     self.lastImportTime = now;
 
-    /* 已经有同名同尺寸的文件，直接复用，不再复制出一份 _2 */
-    NSString *existing = [docs stringByAppendingPathComponent:name];
-    NSDictionary *existAttrs = [fm attributesOfItemAtPath:existing error:NULL];
-    if (existAttrs && [existAttrs[NSFileSize] unsignedLongLongValue] == srcSize) {
-        OPDebug(@"已存在同名同尺寸文件，复用而不重复导入：%@", name);
-        if ([url.path hasPrefix:inbox]) [fm removeItemAtPath:url.path error:NULL];
-        if (scoped) [url stopAccessingSecurityScopedResource];
-        [[NSNotificationCenter defaultCenter] postNotificationName:@"OPImportedFile" object:existing];
-        return;
-    }
+    /* 大文件复制放后台：分享进来时界面不卡，启动瞬间也不会因为容器没就绪而失败 */
+    [self.activeImports addObject:url.path];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSFileManager *bg = [NSFileManager defaultManager];
+        NSError *err = nil;
+        /* 按 Apple 文档：外部文件先申请安全作用域，再用 NSFileCoordinator 读取 */
+        BOOL scoped = [url startAccessingSecurityScopedResource];
+        OPDebugIO(@"安全作用域=%@ path=%@", scoped ? @"是" : @"否", url.path);
+        [bg createDirectoryAtPath:docs withIntermediateDirectories:YES attributes:nil error:NULL];
 
-    NSString *dest = existing;
-    int i = 2;
-    while ([fm fileExistsAtPath:dest]) {
-        NSString *stem = [name stringByDeletingPathExtension];
-        dest = [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_%d.ipa", stem, i++]];
+        NSString *existing = [docs stringByAppendingPathComponent:name];
+        NSDictionary *existAttrs = [bg attributesOfItemAtPath:existing error:NULL];
+        if (existAttrs && [existAttrs[NSFileSize] unsignedLongLongValue] == srcSize) {
+            OPDebug(@"已存在同名同尺寸文件，复用而不重复导入：%@", name);
+            if ([url.path hasPrefix:inbox]) [bg removeItemAtPath:url.path error:NULL];
+            if (scoped) [url stopAccessingSecurityScopedResource];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self.activeImports removeObject:url.path];
+                [[NSNotificationCenter defaultCenter] postNotificationName:@"OPImportedFile" object:existing];
+            });
+            return;
+        }
+
+        NSString *dest = existing;
+        int i = 2;
+        while ([bg fileExistsAtPath:dest]) {
+            NSString *stem = [name stringByDeletingPathExtension];
+            dest = [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_%d.ipa", stem, i++]];
+        }
+
+        NSFileCoordinator *coord = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+        NSError *coordErr = nil;
+        __block BOOL ok = NO;
+        __block NSError *copyErr = nil;
+        [coord coordinateReadingItemAtURL:url options:0 error:&coordErr byAccessor:^(NSURL *readURL) {
+            NSError *inner = nil;
+            ok = [bg copyItemAtPath:readURL.path toPath:dest error:&inner];
+            if (!ok) {
+                /* 分享刚落地的文件可能还在写入，稍等再试一次 */
+                [NSThread sleepForTimeInterval:0.8];
+                inner = nil;
+                ok = [bg copyItemAtPath:readURL.path toPath:dest error:&inner];
+            }
+            copyErr = inner;
+        }];
+        err = copyErr ?: coordErr;
+
+        if (scoped) [url stopAccessingSecurityScopedResource];
+
+        if (!ok) {
+            NSString *already = [docs stringByAppendingPathComponent:name];
+            if ([bg fileExistsAtPath:already]) {
+                OPDebug(@"复制失败但同名文件已存在，按已导入处理：%@", name);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [self.activeImports removeObject:url.path];
+                    [[NSNotificationCenter defaultCenter] postNotificationName:@"OPImportedFile" object:already];
+                });
+                return;
+            }
+            OPDebugErr(@"复制失败：%@ → %@：%@", url.path, dest, err.localizedDescription);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self.activeImports removeObject:url.path];
+                [self notifyImportFailure:name error:err];
+            });
+            return;
+        }
+
+        if ([url.path hasPrefix:inbox]) {
+            [bg removeItemAtPath:url.path error:NULL];
+            OPDebugIO(@"导入后清理 Inbox 原件：%@", url.lastPathComponent);
+        }
+        OPDebugIO(@"导入完成 → %@", dest.lastPathComponent);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self.activeImports removeObject:url.path];
+            [[NSNotificationCenter defaultCenter] postNotificationName:@"OPImportedFile" object:dest];
+        });
+    });
+}
+
+- (void)importPendingInboxFiles
+{
+    NSString *docs = OPDocumentsPath();
+    NSString *inbox = [docs stringByAppendingPathComponent:@"Inbox"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:inbox error:NULL];
+    NSDate *now = [NSDate date];
+    for (NSString *n in items) {
+        if (![n.pathExtension.lowercaseString isEqualToString:@"ipa"]) continue;
+        NSString *p = [inbox stringByAppendingPathComponent:n];
+        NSDictionary *attrs = [fm attributesOfItemAtPath:p error:NULL];
+        NSDate *m = attrs[NSFileModificationDate];
+        if (m && [now timeIntervalSinceDate:m] > 600) continue;   /* 只捞 10 分钟内新到的 */
+        OPDebugIO(@"Inbox 兜底导入：%@", n);
+        [self importURL:[NSURL fileURLWithPath:p]];
     }
-    NSError *err = nil;
-    [fm removeItemAtPath:dest error:NULL];
-    BOOL ok = [fm copyItemAtPath:url.path toPath:dest error:&err];
-    if (scoped) [url stopAccessingSecurityScopedResource];
-    if (!ok) {
-        OPDebugErr(@"复制失败：%@ → %@：%@", url.path, dest, err.localizedDescription);
-        return;
-    }
-    if ([url.path hasPrefix:inbox]) {
-        [fm removeItemAtPath:url.path error:NULL];
-        OPDebugIO(@"导入后清理 Inbox 原件：%@", url.lastPathComponent);
-    }
-    OPDebugIO(@"导入完成 → %@", dest.lastPathComponent);
-    [[NSNotificationCenter defaultCenter] postNotificationName:@"OPImportedFile" object:dest];
+}
+
+- (void)notifyImportFailure:(NSString *)name error:(NSError *)err
+{
+    UIWindow *win = self.window;
+    UIViewController *top = win.rootViewController;
+    while (top.presentedViewController) top = top.presentedViewController;
+    if (!top) return;
+    NSString *msg = [NSString stringWithFormat:@"%@\n%@", name,
+                     err.localizedDescription ?: T(@"未知错误")];
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:T(@"导入失败")
+                                                              message:msg
+                                                       preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:T(@"好") style:UIAlertActionStyleDefault handler:nil]];
+    [top presentViewController:a animated:YES completion:nil];
 }
 
 @end
@@ -3086,7 +3236,6 @@ static int runSnapshot(int argc, char *argv[])
     }
     if (getenv("OP_SIMSTART")) {
         vc.busy = YES;
-        vc.shareButton.hidden = YES;
         vc.progress.hidden = NO;
         vc.progress.progress = 0.0f;
         [vc updateActionState];
@@ -3100,8 +3249,6 @@ static int runSnapshot(int argc, char *argv[])
         vc.statusLabel.text = @"分析 Mach-O…";
     }
     if (getenv("OP_SHARE")) {
-        vc.shareButton.hidden = NO;
-        vc.shareHint.hidden = NO;
         vc.statusLabel.text = @"完成：Minecraft_1.26.70_No_oreui.ipa";
         [vc setValue:@YES forKey:@"logExpanded"];
     }
@@ -3147,7 +3294,16 @@ static int runImportTest(const char *srcPath)
     OPAppDelegate *delegate = [[OPAppDelegate alloc] init];
     [delegate importURL:[NSURL fileURLWithPath:src]];
     [delegate importURL:[NSURL fileURLWithPath:src]];   /* 模拟重复投递 */
-    NSArray *left = [[fm contentsOfDirectoryAtPath:docs error:NULL]
+    /* 复制已改为后台执行，这里等它落地 */
+    NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:8.0];
+    NSArray *left = @[];
+    while ([limit timeIntervalSinceNow] > 0) {
+        left = [[fm contentsOfDirectoryAtPath:docs error:NULL]
+                filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"SELF ENDSWITH %@", @".ipa"]];
+        if (left.count > 0) break;
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.2]];
+    }
+    left = [[fm contentsOfDirectoryAtPath:docs error:NULL]
                      filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"SELF ENDSWITH %@", @".ipa"]];
     printf("Documents 里剩余 %lu 个 IPA：%s\n", (unsigned long)left.count,
            [[left componentsJoinedByString:@", "] UTF8String]);

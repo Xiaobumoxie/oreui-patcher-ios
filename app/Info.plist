@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>zh_CN</string>
 	<key>CFBundleDisplayName</key>
-	<string>OreUI Patcher</string>
+	<string>去OreUI打包</string>
 	<key>CFBundleExecutable</key>
 	<string>OreUIPatcher</string>
 	<key>CFBundleIdentifier</key>
@@ -13,13 +13,13 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>OreUI Patcher</string>
+	<string>去OreUI打包</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.7.5</string>
+	<string>1.9.1</string>
 	<key>CFBundleVersion</key>
-	<string>24</string>
+	<string>36</string>
 	<key>LSApplicationQueriesSchemes</key>
 	<array>
 		<string>mqq</string>
@@ -87,7 +87,7 @@
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
-	<true/>
+	<false/>
 	<key>UIRequiresFullScreen</key>
 	<false/>
 	<key>UILaunchScreen</key>

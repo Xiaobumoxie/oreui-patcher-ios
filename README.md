@@ -9,7 +9,9 @@
 
 桌面名跟随**系统语言**，App 内标题跟随**「文A」**。
 
-把桌面/越狱脚本版 [OreUI_Patcher]（Python + 本地 Web 界面）重写成**一个原生 iOS App**：
+为**未越狱的 iPhone / iPad（含折叠屏 iPhone Duo）**设计：把桌面/越狱脚本版 [OreUI_Patcher]（Python + 本地 Web 界面）重写成**一个原生 iOS App**。
+
+它本身不依赖越狱——用你自己的证书重签即可安装；装了 TrollStore 的设备也可以直接装。具体见「安装」。
 把你自己砸壳的 `Minecraft.ipa` 丢进 App，它负责定位 `getTechStackForScreen`、把函数头 8 字节改成
 `mov w0, #0; ret`，再流式重打包出一个 `*_No_oreui.ipa`。
 
@@ -52,7 +54,7 @@
 - **分享导入**：声明了 `com.apple.itunes.ipa` 文档类型，在「文件」里长按 IPA → 分享，可以直接分享到本应用（中文系统显示「去OreUI打包」，英文系统显示 OreUI Patcher）；App 收到后会复制进自己的目录并自动选中
 - **批量选择**：右上角「选择」进入多选，底部条可以「处理选中」（顺序跑，跳过已处理产物）或「删除选中」
 - **自适应布局**：compact 单列、regular 两列（iPad / 折叠屏展开 / 分屏），跟随尺寸类实时重排
-- **侧滑删除**：列表项左滑露出红色「删除」，点一下就把这个 IPA（导入的或产物）从 App 里删掉；同时只允许一行展开，处理过程中禁止删除
+- **侧滑操作**：列表项左滑露出「分享」+「删除」，轻滑只出删除、继续滑出分享，点一下就把这个 IPA（导入的或产物）从 App 里删掉；同时只允许一行展开，处理过程中禁止删除
 - **动态字体**：`UIFontMetrics` 缩放 + `adjustsFontForContentSizeCategory`
 - **iPad**：支持全部四个方向、`UIRequiresFullScreen = NO`（可分屏）
 
