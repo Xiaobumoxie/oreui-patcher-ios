@@ -457,7 +457,7 @@ boot: runloop ok
 
 - 导航栏左上角新增 GitHub 图标（透明底模板图，点击打开仓库地址）。
   - 第一个版本直接用官方 PNG，白底被模板渲染成整块蓝色方块；
-    改成「亮度转 alpha」把白底抠透明后才正常（脚本 `_probe/make_gh_icon.js`）。
+    改成「亮度转 alpha」把白底抠透明后才正常（本地脚本，未包含在仓库）。
 - 启动 1.5 秒后请求 `releases/latest`：
   - 比对 `tag_name` 与 `CFBundleShortVersionString`（按 `.` 分段数值比较）
   - 有新版弹窗：标题「发现新版本 x.y.z」，正文是清洗过 markdown 的更新日志
