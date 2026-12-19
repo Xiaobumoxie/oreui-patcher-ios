@@ -323,6 +323,46 @@ static UILabel *OPLabel(NSString *text, UIFont *font, UIColor *color)
     return l;
 }
 
+/* 分区标题：iOS 13+ 用 SF Symbol 图标，iOS 12 回退成 "N · 标题" */
+static UIImage *OPSectionIcon(NSString *symbol)
+{
+    if (@available(iOS 13.0, *)) {
+        UIImageSymbolConfiguration *cfg =
+            [UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightSemibold];
+        UIImage *img = [UIImage systemImageNamed:symbol withConfiguration:cfg];
+        if (img) return [img imageWithTintColor:OPAccentColor() renderingMode:UIImageRenderingModeAlwaysOriginal];
+    }
+    return nil;
+}
+
+static UILabel *OPHeader(NSString *symbol, NSString *numberedTitle)
+{
+    UILabel *l = OPLabel(numberedTitle, OPFont(UIFontTextStyleHeadline, UIFontWeightSemibold), OPLabelColor());
+    UIImage *icon = OPSectionIcon(symbol);
+    if (!icon) return l;
+
+    NSString *title = T(numberedTitle);
+    NSRange sep = [title rangeOfString:@" · "];
+    if (sep.location != NSNotFound) title = [title substringFromIndex:NSMaxRange(sep)];
+
+    NSTextAttachment *att = [[NSTextAttachment alloc] init];
+    att.image = icon;
+    att.bounds = CGRectMake(0, -2.5, icon.size.width, icon.size.height);
+
+    NSMutableAttributedString *s = [[NSMutableAttributedString alloc]
+        initWithAttributedString:[NSAttributedString attributedStringWithAttachment:att]];
+    [s appendAttributedString:[[NSAttributedString alloc] initWithString:@"  "
+        attributes:@{NSFontAttributeName: OPFont(UIFontTextStyleHeadline, UIFontWeightSemibold),
+                     NSForegroundColorAttributeName: OPLabelColor()}]];
+    [s appendAttributedString:[[NSAttributedString alloc] initWithString:title
+        attributes:@{NSFontAttributeName: OPFont(UIFontTextStyleHeadline, UIFontWeightSemibold),
+                     NSForegroundColorAttributeName: OPLabelColor()}]];
+    l.attributedText = s;
+    l.tag = 1001;   /* 标记为图标标题，避免被重新加编号 */
+    return l;
+}
+
+
 static UIView *OPCard(UIView *content)
 {
     UIView *card = [[UIView alloc] init];
@@ -1700,6 +1740,7 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
 - (void)renumberSectionLabel:(UILabel *)label index:(NSInteger)n
 {
     if (!label) return;
+    if (label.tag == 1001) return;   /* iOS 13+ 用图标标题，不再加数字 */
     NSString *text = label.text ?: @"";
     NSRange sep = [text rangeOfString:@" · "];
     NSString *base = sep.location == NSNotFound ? text : [text substringFromIndex:NSMaxRange(sep)];
@@ -1752,7 +1793,7 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
 
 - (UIView *)buildImportCard
 {
-    UILabel *head = OPLabel(@"1 · 导入 IPA", OPFont(UIFontTextStyleHeadline, UIFontWeightSemibold), OPLabelColor());
+    UILabel *head = OPHeader(@"square.and.arrow.down", @"1 · 导入 IPA");
     self.importHeadLabel = head;
 
     self.dropZone = [[OPDropZone alloc] initWithFrame:CGRectZero];
@@ -1794,7 +1835,7 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
 
 - (UIView *)buildActionCard
 {
-    UILabel *head = OPLabel(@"2 · 处理", OPFont(UIFontTextStyleHeadline, UIFontWeightSemibold), OPLabelColor());
+    UILabel *head = OPHeader(@"wand.and.stars", @"2 · 处理");
     self.actionHeadLabel = head;
 
     self.modeControl = [[UISegmentedControl alloc] initWithItems:@[T(@"仅去 OreUI"), T(@"去 OreUI + 注入")]];
@@ -2703,7 +2744,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
 
 - (UIView *)buildDebugCard
 {
-    UILabel *head = OPLabel(@"4 · 调试", OPFont(UIFontTextStyleHeadline, UIFontWeightSemibold), OPLabelColor());
+    UILabel *head = OPHeader(@"ladybug.fill", @"4 · 调试");
     self.debugHeadLabel = head;
 
     UILabel *title = OPLabel(@"记录调试日志", OPFont(UIFontTextStyleBody, UIFontWeightRegular), OPLabelColor());
@@ -2949,7 +2990,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
 
 - (UIView *)buildResourceCard
 {
-    UILabel *head = OPLabel(@"6 · 资源", OPFont(UIFontTextStyleHeadline, UIFontWeightSemibold), OPLabelColor());
+    UILabel *head = OPHeader(@"shippingbox.fill", @"6 · 资源");
     self.resourceHeadLabel = head;
 
     OPLinkRow *download = [[OPLinkRow alloc] initWithFrame:CGRectZero];
@@ -2979,7 +3020,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
 
 - (UIView *)buildCreditsCard
 {
-    UILabel *head = OPLabel(@"5 · 鸣谢", OPFont(UIFontTextStyleHeadline, UIFontWeightSemibold), OPLabelColor());
+    UILabel *head = OPHeader(@"heart.fill", @"5 · 鸣谢");
     self.creditsHeadLabel = head;
 
     UIStackView *info = [[UIStackView alloc] initWithArrangedSubviews:@[

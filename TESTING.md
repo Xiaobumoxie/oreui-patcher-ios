@@ -530,3 +530,13 @@ boot: runloop ok
   - **只在启动时清理一次**（回前台不再清理），符合“每次打开 App 清理”的预期；
   - 阈值 60 秒 → **10 分钟**；
   - 清理时跳过 `activeImports` 里正在复制的源路径。
+
+## 36. 1.9.3：分区标题换成图标
+
+- 五个分区标题（导入 IPA / 处理 / 调试 / 鸣谢 / 资源）在 iOS 13+ 改用 SF Symbol 图标
+  （`square.and.arrow.down` / `wand.and.stars` / `ladybug.fill` / `heart.fill` / `shippingbox.fill`），
+  不再显示「1 ·」「2 ·」编号；文字仍是原来的本地化标题，切换语言后图标和文字都正常。
+- 图标用 `NSTextAttachment` 拼进 `attributedText`，标题打上 `tag = 1001`；
+  `renumberSectionLabel:index:` 直接跳过带 tag 的标题，避免自动编号把数字再写回去。
+- iOS 12 取不到 SF Symbol，自动回退为原来的「N · 标题」文字，旧系统行为不变。
+- 版本号 1.9.3（build 57）；产物二进制中可查到五个 symbol 名称，iPad 实机界面显示为图标标题。
