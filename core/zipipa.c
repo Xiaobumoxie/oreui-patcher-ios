@@ -28,7 +28,6 @@ static uint64_t r64(const uint8_t *p) { return (uint64_t)r32(p) | ((uint64_t)r32
 
 static void w16(uint8_t *p, uint16_t v) { p[0] = v & 0xFF; p[1] = v >> 8; }
 static void w32(uint8_t *p, uint32_t v) { p[0] = v & 0xFF; p[1] = (v >> 8) & 0xFF; p[2] = (v >> 16) & 0xFF; p[3] = v >> 24; }
-static void w64(uint8_t *p, uint64_t v) { w32(p, (uint32_t)v); w32(p + 4, (uint32_t)(v >> 32)); }
 
 static int read_at(FILE *f, uint64_t off, void *buf, size_t len)
 {

@@ -12,6 +12,12 @@ BUNDLE="$OUT/Payload/$APP_NAME.app"
 rm -rf "$OUT"
 mkdir -p "$BUNDLE"
 
+UTI_FLAGS=""
+if [ -d "$SDK/System/Library/Frameworks/UniformTypeIdentifiers.framework" ]; then
+    # iOS 14+ 文档选择器用 UTType；iOS 12/13 仍走旧 API，所以必须弱链接
+    UTI_FLAGS="-weak_framework UniformTypeIdentifiers"
+fi
+
 echo "== compiling =="
 clang -target arm64-apple-ios12.0 \
       -isysroot "$SDK" \
@@ -19,6 +25,7 @@ clang -target arm64-apple-ios12.0 \
       -I "$SRC/core" \
       "$SRC/app/main.m" "$SRC/core/macho.c" "$SRC/core/zipipa.c" "$SRC/core/inject.c" \
       -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore -framework ImageIO \
+      $UTI_FLAGS \
       -lz \
       -o "$BUNDLE/OreUIPatcher"
 

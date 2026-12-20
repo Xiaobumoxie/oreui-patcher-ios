@@ -5,10 +5,14 @@
 #import <UIKit/UIKit.h>
 #import <ImageIO/ImageIO.h>
 #import <Foundation/Foundation.h>
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 140000
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#endif
 
 #include <math.h>
 #include <mach/mach.h>
 #include <mach/task_info.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <stdlib.h>
 
@@ -17,6 +21,24 @@
 #include "zipipa.h"
 
 static const uint8_t kPatchBytes[8] = {0x00, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6};
+
+/* 处理中可随时取消；主线程发出请求，后台引擎在各阶段检查。 */
+static _Atomic int gOPCancelRequested = 0;
+
+static BOOL OPCancelRequested(void)
+{
+    return atomic_load_explicit(&gOPCancelRequested, memory_order_relaxed) != 0;
+}
+
+static void OPCancelRequest(void)
+{
+    atomic_store_explicit(&gOPCancelRequested, 1, memory_order_relaxed);
+}
+
+static void OPCancelReset(void)
+{
+    atomic_store_explicit(&gOPCancelRequested, 0, memory_order_relaxed);
+}
 
 /* ------------------------------------------------------------------ */
 /* Colours (iOS 12 has no dynamic colours, so fall back politely)      */
@@ -60,8 +82,11 @@ static UIColor *OPRedColor(void)
 
 static UIFont *OPmonoFont(CGFloat size)
 {
-    if (@available(iOS 13.0, *)) return [UIFont monospacedSystemFontOfSize:size weight:UIFontWeightRegular];
-    return [UIFont fontWithName:@"Menlo" size:size] ?: [UIFont systemFontOfSize:size];
+    UIFont *base;
+    if (@available(iOS 13.0, *)) base = [UIFont monospacedSystemFontOfSize:size weight:UIFontWeightRegular];
+    else base = [UIFont fontWithName:@"Menlo" size:size] ?: [UIFont systemFontOfSize:size];
+    /* 日志也跟随动态字体；默认字号下仍是 12pt 等宽字体 */
+    return [[UIFontMetrics metricsForTextStyle:UIFontTextStyleCaption1] scaledFontForFont:base];
 }
 
 static UIFont *OPFont(UIFontTextStyle style, UIFontWeight weight)
@@ -71,6 +96,40 @@ static UIFont *OPFont(UIFontTextStyle style, UIFontWeight weight)
                            weight >= UIFontWeightSemibold ? UIFontDescriptorTraitBold : 0];
     UIFont *f = d ? [UIFont fontWithDescriptor:d size:0] : base;
     return [[UIFontMetrics metricsForTextStyle:style] scaledFontForFont:f];
+}
+
+static void OPConfigureButtonTitle(UIButton *b)
+{
+    b.titleLabel.numberOfLines = 0;
+    b.titleLabel.textAlignment = NSTextAlignmentCenter;
+    b.titleLabel.lineBreakMode = NSLineBreakByWordWrapping;
+    b.titleLabel.adjustsFontForContentSizeCategory = YES;
+}
+
+static BOOL OPReduceMotionEnabled(void)
+{
+    return UIAccessibilityIsReduceMotionEnabled();
+}
+
+/* 自定义控件的动态字体阈值：Apple 的“辅助功能字号”或系统最大两档普通字号 */
+static BOOL OPLargeTextLayout(UIContentSizeCategory category)
+{
+    if (UIContentSizeCategoryIsAccessibilityCategory(category)) return YES;
+    return [category isEqualToString:UIContentSizeCategoryExtraExtraLarge] ||
+           [category isEqualToString:UIContentSizeCategoryExtraExtraExtraLarge];
+}
+
+/* 处理时间统一显示为 mm:ss 或 h:mm:ss；剩余时间向上取整，避免还没完就显示 00:00 */
+static NSString *OPDurationString(NSTimeInterval seconds, BOOL roundUp)
+{
+    if (!isfinite(seconds) || seconds < 0) seconds = 0;
+    if (seconds > 99.0 * 3600.0) seconds = 99.0 * 3600.0;
+    NSInteger total = (NSInteger)(roundUp ? ceil(seconds) : floor(seconds));
+    NSInteger h = total / 3600;
+    NSInteger m = (total % 3600) / 60;
+    NSInteger s = total % 60;
+    if (h > 0) return [NSString stringWithFormat:@"%ld:%02ld:%02ld", (long)h, (long)m, (long)s];
+    return [NSString stringWithFormat:@"%02ld:%02ld", (long)m, (long)s];
 }
 
 /* ------------------------------------------------------------------ */
@@ -284,6 +343,20 @@ static void OPCleanInbox(NSTimeInterval olderThan, NSSet<NSString *> *exclude)
     }
 }
 
+/* 处理中途被系统杀掉时，留下的是 .partial，不会被当成 IPA 列出。下次启动清掉。 */
+static void OPCleanPartialOutputs(void)
+{
+    NSString *docs = OPDocumentsPath();
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:docs error:NULL];
+    for (NSString *name in items) {
+        if (![name hasSuffix:@".partial"]) continue;
+        if ([fm removeItemAtPath:[docs stringByAppendingPathComponent:name] error:NULL]) {
+            OPDebugIO(@"清理未完成的输出：%@", name);
+        }
+    }
+}
+
 static void OPDebugSetEnabled(BOOL on)
 {
     gOPDebugOn = on;
@@ -327,8 +400,10 @@ static UILabel *OPLabel(NSString *text, UIFont *font, UIColor *color)
 static UIImage *OPSectionIcon(NSString *symbol)
 {
     if (@available(iOS 13.0, *)) {
+        CGFloat pt = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleHeadline]
+                      scaledValueForValue:17.0];
         UIImageSymbolConfiguration *cfg =
-            [UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightSemibold];
+            [UIImageSymbolConfiguration configurationWithPointSize:pt weight:UIImageSymbolWeightSemibold];
         UIImage *img = [UIImage systemImageNamed:symbol withConfiguration:cfg];
         if (img) return [img imageWithTintColor:OPAccentColor() renderingMode:UIImageRenderingModeAlwaysOriginal];
     }
@@ -420,6 +495,7 @@ static const NSInteger OPInjectModeIndex = 1;
 @property (nonatomic, weak) id<OPEngineDelegate> delegate;
 @property (nonatomic, copy) NSString *workBinary;
 @property (nonatomic, copy) NSString *workPlist;
+@property (nonatomic, assign) BOOL cancelled;
 - (NSString *)patchIPA:(NSString *)srcPath dylibs:(NSArray<NSString *> *)dylibPaths
                 bundleID:(NSString *)newBundleID error:(NSString **)errorOut;
 @end
@@ -447,6 +523,21 @@ static const NSInteger OPInjectModeIndex = 1;
     return nil;
 }
 
+- (BOOL)abortIfCancelledWithReader:(zip_reader *)zr
+                            writer:(zip_writer *)zw
+                        writerOpen:(BOOL)writerOpen
+                        tempOutput:(NSString *)tmpOut
+                          errorOut:(NSString **)errorOut
+{
+    if (!OPCancelRequested()) return NO;
+    if (writerOpen && zw) zw_abort(zw);
+    if (zr) zip_close(zr);
+    if (tmpOut) [[NSFileManager defaultManager] removeItemAtPath:tmpOut error:NULL];
+    self.cancelled = YES;
+    [self fail:T(@"已取消") error:errorOut];
+    return YES;
+}
+
 - (NSString *)patchIPA:(NSString *)srcPath dylibs:(NSArray<NSString *> *)dylibPaths
                 bundleID:(NSString *)newBundleID error:(NSString **)errorOut
 {
@@ -454,9 +545,11 @@ static const NSInteger OPInjectModeIndex = 1;
     zip_reader zr;
     memset(&zr, 0, sizeof(zr));
     NSString *outPath = nil;
+    NSString *tmpOutPath = nil;
     zip_writer zw;
     memset(&zw, 0, sizeof(zw));
     BOOL writerOpen = NO;
+    self.cancelled = NO;
 
     CFAbsoluteTime tAll = CFAbsoluteTimeGetCurrent();
     CFAbsoluteTime tStage = tAll;
@@ -464,7 +557,7 @@ static const NSInteger OPInjectModeIndex = 1;
     unsigned long long srcSize = [srcAttrs[NSFileSize] unsignedLongLongValue];
     OPDebugEng(@"==== 开始处理 %@ · %.1f MB · 模式=%@ · 包名=%@ · 磁盘可用 %.1f GB · 进程 %.0f MB",
                srcPath.lastPathComponent, srcSize / 1048576.0,
-               dylibPaths.count ? @"去OreUI+注入" : @"仅去OreUI",
+               dylibPaths.count ? T(@"去 OreUI + 注入") : T(@"仅去 OreUI"),
                newBundleID.length ? newBundleID : @"(原包名)",
                OPFreeDiskBytes() / 1073741824.0, OPResidentMB());
 
@@ -491,7 +584,7 @@ static const NSInteger OPInjectModeIndex = 1;
     }
     if (plistIdx < 0) {
         zip_close(&zr);
-        return [self fail:@"这个包里找不到 Payload/*.app/Info.plist" error:errorOut];
+        return [self fail:T(@"这个包里找不到 Payload/*.app/Info.plist") error:errorOut];
     }
 
     NSString *appDir = [NSString stringWithUTF8String:zr.ents[plistIdx].name];
@@ -527,6 +620,19 @@ static const NSInteger OPInjectModeIndex = 1;
     if (binIdx < 0) {
         zip_close(&zr);
         return [self fail:OPF(@"找不到可执行文件 %@", exeName) error:errorOut];
+    }
+
+    /* 先算磁盘：源包 + 解出来的主程序 + 64 MB 余量，不够就明确报错，别写到一半撑爆。 */
+    unsigned long long binUsize = zr.ents[binIdx].usize;
+    unsigned long long freeBytes = OPFreeDiskBytes();
+    unsigned long long needBytes = srcSize + binUsize + 64ULL * 1024ULL * 1024ULL;
+    OPDebugEng(@"空间检查：需要 %.2f GB，可用 %.2f GB（主程序 %.2f GB）",
+               needBytes / 1073741824.0, freeBytes / 1073741824.0, binUsize / 1073741824.0);
+    if (freeBytes < needBytes) {
+        zip_close(&zr);
+        return [self fail:OPF(@"磁盘空间不足：至少需要 %.1f GB，当前可用 %.1f GB",
+                              needBytes / 1073741824.0, freeBytes / 1073741824.0)
+                    error:errorOut];
     }
 
     NSMutableDictionary<NSString *, NSString *> *replacedPlists = [NSMutableDictionary dictionary];
@@ -575,6 +681,8 @@ static const NSInteger OPInjectModeIndex = 1;
 
     [self logLine:OPF(@"应用：%@", bundleId ?: @"?")];
     [self logLine:OPF(@"版本：%@ (%@)", version ?: @"?", build ?: @"?")];
+    if ([self abortIfCancelledWithReader:&zr writer:&zw writerOpen:NO
+                              tempOutput:nil errorOut:errorOut]) return nil;
     [self progress:0.08f status:T(@"解开主程序…")];
 
     /* 2. extract the big binary to a temp file */
@@ -588,6 +696,8 @@ static const NSInteger OPInjectModeIndex = 1;
         zip_close(&zr);
         return [self fail:OPF(@"解开主程序失败：%s", err) error:errorOut];
     }
+    if ([self abortIfCancelledWithReader:&zr writer:&zw writerOpen:NO
+                              tempOutput:nil errorOut:errorOut]) return nil;
 
     /* 3. locate + patch */
     [self progress:0.25f status:T(@"分析 Mach-O…")];
@@ -609,7 +719,7 @@ static const NSInteger OPInjectModeIndex = 1;
     if (cand.patched) {
         mo_close(&mo, mfd);
         zip_close(&zr);
-        return [self fail:@"这个 IPA 已经去过 OreUI 了，无需重复处理" error:errorOut];
+        return [self fail:T(@"这个 IPA 已经去过 OreUI 了，无需重复处理") error:errorOut];
     }
 
     OPDebugEng(@"解包完成，用时 %.1f s", (CFAbsoluteTimeGetCurrent() - tExtract));
@@ -628,6 +738,8 @@ static const NSInteger OPInjectModeIndex = 1;
     }
     OPDebugEng(@"补丁已写入 8 字节 @0x%08llX", (unsigned long long)cand.off);
     mo_close(&mo, mfd);
+    if ([self abortIfCancelledWithReader:&zr writer:&zw writerOpen:NO
+                              tempOutput:nil errorOut:errorOut]) return nil;
 
     /* 3.5 inject dylibs (optional) */
     BOOL injecting = (dylibPaths.count > 0);
@@ -656,6 +768,8 @@ static const NSInteger OPInjectModeIndex = 1;
                    (unsigned long)linkNames.count, freeSpace);
     }
 
+    if ([self abortIfCancelledWithReader:&zr writer:&zw writerOpen:NO
+                              tempOutput:nil errorOut:errorOut]) return nil;
     [self progress:0.45f status:T(@"重写打包…")];
 
     /* 4. output name */
@@ -670,10 +784,14 @@ static const NSInteger OPInjectModeIndex = 1;
                    OPF(@"%@%@_%d.ipa", stem, suffix, n++)];
     }
     [[NSFileManager defaultManager] removeItemAtPath:outPath error:NULL];
+    /* 先写 .partial，校验通过后再改名；中途被杀掉也不会留下一个看起来正常的坏 IPA */
+    tmpOutPath = [outPath stringByAppendingString:@".partial"];
+    [[NSFileManager defaultManager] removeItemAtPath:tmpOutPath error:NULL];
 
     OPDebugEng(@"输出 → %@", outPath.lastPathComponent);
-    if (zw_open(&zw, outPath.fileSystemRepresentation, err, sizeof(err)) != 0) {
+    if (zw_open(&zw, tmpOutPath.fileSystemRepresentation, err, sizeof(err)) != 0) {
         zip_close(&zr);
+        [[NSFileManager defaultManager] removeItemAtPath:tmpOutPath error:NULL];
         return [self fail:OPF(@"无法创建输出文件：%s", err) error:errorOut];
     }
     writerOpen = YES;
@@ -681,6 +799,9 @@ static const NSInteger OPInjectModeIndex = 1;
     /* 5. rewrite every entry, replacing the binary */
     size_t total = zr.n;
     for (size_t i = 0; i < total; i++) {
+        if (i % 64 == 0 &&
+            [self abortIfCancelledWithReader:&zr writer:&zw writerOpen:writerOpen
+                                  tempOutput:tmpOutPath errorOut:errorOut]) return nil;
         if (injecting) {
             NSString *entryName = [NSString stringWithUTF8String:zr.ents[i].name];
             BOOL skip = NO;
@@ -703,7 +824,7 @@ static const NSInteger OPInjectModeIndex = 1;
             zw_abort(&zw);
             writerOpen = NO;
             zip_close(&zr);
-            [[NSFileManager defaultManager] removeItemAtPath:outPath error:NULL];
+            [[NSFileManager defaultManager] removeItemAtPath:tmpOutPath error:NULL];
             return [self fail:OPF(@"写入第 %zu 项失败：%s", i, err) error:errorOut];
         }
         if (i % 256 == 0) {
@@ -712,6 +833,8 @@ static const NSInteger OPInjectModeIndex = 1;
         }
     }
 
+    if ([self abortIfCancelledWithReader:&zr writer:&zw writerOpen:writerOpen
+                              tempOutput:tmpOutPath errorOut:errorOut]) return nil;
     for (NSString *p in dylibPaths) {
         NSString *zipName = [appDir stringByAppendingPathComponent:p.lastPathComponent];
         [self progress:0.91f status:OPF(@"打包 %@", p.lastPathComponent)];
@@ -720,7 +843,7 @@ static const NSInteger OPInjectModeIndex = 1;
             zw_abort(&zw);
             writerOpen = NO;
             zip_close(&zr);
-            [[NSFileManager defaultManager] removeItemAtPath:outPath error:NULL];
+            [[NSFileManager defaultManager] removeItemAtPath:tmpOutPath error:NULL];
             return [self fail:OPF(@"加入 %@ 失败：%s", p.lastPathComponent, err)
                         error:errorOut];
         }
@@ -733,11 +856,13 @@ static const NSInteger OPInjectModeIndex = 1;
         zw_abort(&zw);
         writerOpen = NO;
         zip_close(&zr);
-        [[NSFileManager defaultManager] removeItemAtPath:outPath error:NULL];
+        [[NSFileManager defaultManager] removeItemAtPath:tmpOutPath error:NULL];
         return [self fail:OPF(@"收尾失败：%s", err) error:errorOut];
     }
     zw_abort(&zw);
     writerOpen = NO;
+    if ([self abortIfCancelledWithReader:&zr writer:&zw writerOpen:NO
+                              tempOutput:tmpOutPath errorOut:errorOut]) return nil;
 
     /* 6. verify */
     CFAbsoluteTime tVerify = CFAbsoluteTimeGetCurrent();
@@ -747,20 +872,29 @@ static const NSInteger OPInjectModeIndex = 1;
 
     zip_reader v;
     memset(&v, 0, sizeof(v));
-    if (zip_open(&v, outPath.fileSystemRepresentation, err, sizeof(err)) == 0) {
+    if (zip_open(&v, tmpOutPath.fileSystemRepresentation, err, sizeof(err)) == 0) {
         long vi = zip_find(&v, binEntryName.UTF8String);
         if (vi < 0) vi = zip_find_suffix(&v, OPF(@"/%@", exeName).UTF8String);
         uint8_t got[8] = {0};
         if (vi < 0 || zip_peek(&v, (size_t)vi, patchOff, got, 8, err, sizeof(err)) != 0 ||
             memcmp(got, kPatchBytes, 8) != 0) {
             zip_close(&v);
-            [[NSFileManager defaultManager] removeItemAtPath:outPath error:NULL];
-            return [self fail:@"产物校验失败（补丁字节不一致），已删除输出" error:errorOut];
+            [[NSFileManager defaultManager] removeItemAtPath:tmpOutPath error:NULL];
+            return [self fail:T(@"产物校验失败（补丁字节不一致），已删除输出") error:errorOut];
         }
         zip_close(&v);
     } else {
-        [[NSFileManager defaultManager] removeItemAtPath:outPath error:NULL];
+        [[NSFileManager defaultManager] removeItemAtPath:tmpOutPath error:NULL];
         return [self fail:OPF(@"产物无法重新打开校验：%s", err) error:errorOut];
+    }
+
+    if ([self abortIfCancelledWithReader:NULL writer:NULL writerOpen:NO
+                              tempOutput:tmpOutPath errorOut:errorOut]) return nil;
+    NSError *moveErr = nil;
+    if (![[NSFileManager defaultManager] moveItemAtPath:tmpOutPath toPath:outPath error:&moveErr]) {
+        [[NSFileManager defaultManager] removeItemAtPath:tmpOutPath error:NULL];
+        return [self fail:OPF(@"无法保存输出文件：%@",
+                              moveErr.localizedDescription ?: T(@"未知错误")) error:errorOut];
     }
 
     [[NSFileManager defaultManager] removeItemAtPath:self.workBinary error:NULL];
@@ -781,6 +915,61 @@ static const NSInteger OPInjectModeIndex = 1;
 
 @end
 
+/* iOS 12 的 UIButton 不会按多行标题自动撑高；这里按实际宽度算高度 */
+@interface OPMultilineButton : UIButton
+@end
+
+@implementation OPMultilineButton
+
+- (CGSize)intrinsicContentSize
+{
+    CGSize size = [super intrinsicContentSize];
+    if (self.titleLabel.numberOfLines == 1 || self.titleLabel.text.length == 0) return size;
+    CGFloat available = self.titleLabel.preferredMaxLayoutWidth;
+    if (available <= 0) {
+        available = CGRectGetWidth(self.bounds)
+            - self.contentEdgeInsets.left - self.contentEdgeInsets.right;
+    }
+    if (available <= 0) return size;
+    CGSize fit = [self.titleLabel sizeThatFits:CGSizeMake(available, CGFLOAT_MAX)];
+    size.height = MAX(size.height, ceil(fit.height)
+                      + self.contentEdgeInsets.top + self.contentEdgeInsets.bottom);
+    size.width = MAX(size.width, ceil(fit.width)
+                     + self.contentEdgeInsets.left + self.contentEdgeInsets.right);
+    return size;
+}
+
+- (void)layoutSubviews
+{
+    [super layoutSubviews];
+    if (self.titleLabel.numberOfLines == 1) return;
+    CGFloat available = CGRectGetWidth(self.bounds)
+        - self.contentEdgeInsets.left - self.contentEdgeInsets.right;
+    if (available <= 0) return;
+    if (fabs(self.titleLabel.preferredMaxLayoutWidth - available) > 0.5) {
+        self.titleLabel.preferredMaxLayoutWidth = available;
+        [self invalidateIntrinsicContentSize];
+    }
+}
+
+- (void)traitCollectionDidChange:(UITraitCollection *)previous
+{
+    [super traitCollectionDidChange:previous];
+    if (previous &&
+        ![previous.preferredContentSizeCategory
+          isEqualToString:self.traitCollection.preferredContentSizeCategory]) {
+        [self invalidateIntrinsicContentSize];
+    }
+}
+
+- (void)setHighlighted:(BOOL)highlighted
+{
+    [super setHighlighted:highlighted];
+    self.titleLabel.alpha = highlighted ? 0.6 : 1.0;
+}
+
+@end
+
 /* ------------------------------------------------------------------ */
 /* File row                                                            */
 /* ------------------------------------------------------------------ */
@@ -797,6 +986,7 @@ static const NSInteger OPInjectModeIndex = 1;
 @property (nonatomic, assign) BOOL swipeEnabled;
 @property (nonatomic, assign) BOOL selectionCircleStyle;
 - (void)setSelectedState:(BOOL)selected;
+- (void)setSelectedState:(BOOL)selected animated:(BOOL)animated;
 - (void)setSelectionCircleStyle:(BOOL)circle;
 - (void)closeSwipeAnimated:(BOOL)animated;
 - (void)openSwipeForPreview;
@@ -824,24 +1014,26 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
     self.clipsToBounds = YES;
     self.backgroundColor = [UIColor clearColor];
 
-    _deleteButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    _deleteButton = [[OPMultilineButton alloc] initWithFrame:CGRectZero];
     _deleteButton.translatesAutoresizingMaskIntoConstraints = NO;
     _deleteButton.backgroundColor = OPRedColor();
     [_deleteButton setTitle:T(@"删除") forState:UIControlStateNormal];
     [_deleteButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     _deleteButton.titleLabel.font = OPFont(UIFontTextStyleBody, UIFontWeightSemibold);
+    OPConfigureButtonTitle(_deleteButton);
     _deleteButton.clipsToBounds = YES;
     _deleteButton.hidden = YES;   /* 关闭状态下不参与命中测试 */
     [_deleteButton addTarget:self action:@selector(deleteTapped)
             forControlEvents:UIControlEventTouchUpInside];
     [self addSubview:_deleteButton];
 
-    _shareButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    _shareButton = [[OPMultilineButton alloc] initWithFrame:CGRectZero];
     _shareButton.translatesAutoresizingMaskIntoConstraints = NO;
     _shareButton.backgroundColor = OPAccentColor();
     [_shareButton setTitle:T(@"分享") forState:UIControlStateNormal];
     [_shareButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     _shareButton.titleLabel.font = OPFont(UIFontTextStyleBody, UIFontWeightSemibold);
+    OPConfigureButtonTitle(_shareButton);
     _shareButton.clipsToBounds = YES;
     _shareButton.hidden = YES;
     [_shareButton addTarget:self action:@selector(shareTapped)
@@ -919,7 +1111,11 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
         [[UIAccessibilityCustomAction alloc] initWithName:T(@"删除")
                                                   target:self
                                                 selector:@selector(accessibilityDelete)];
-    self.accessibilityCustomActions = @[remove];
+    UIAccessibilityCustomAction *share =
+        [[UIAccessibilityCustomAction alloc] initWithName:T(@"分享")
+                                                  target:self
+                                                selector:@selector(accessibilityShare)];
+    self.accessibilityCustomActions = @[share, remove];
     return self;
 }
 
@@ -1011,6 +1207,7 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
 
 - (void)settleTo:(CGFloat)target animated:(BOOL)animated
 {
+    if (animated && OPReduceMotionEnabled()) animated = NO;
     BOOL open = target > 0.0;
     self.swipeOpen = open;
     self.checkLabel.hidden = open;
@@ -1062,11 +1259,87 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
     return YES;
 }
 
+- (BOOL)accessibilityShare
+{
+    if (self.onShare) self.onShare(self);
+    return YES;
+}
+
 - (void)setSelectedState:(BOOL)selected
 {
-    self.checkLabel.text = selected ? @"✓" : (self.selectionCircleStyle ? @"○" : @"");
-    self.checkLabel.textColor = selected ? OPAccentColor() : OPSecondaryLabelColor();
-    self.checkLabel.hidden = (!selected && !self.selectionCircleStyle);
+    [self setSelectedState:selected animated:NO];
+}
+
+- (void)setSelectedState:(BOOL)selected animated:(BOOL)animated
+{
+    NSString *text = selected ? @"✓" : (self.selectionCircleStyle ? @"○" : @"");
+    UIColor *color = selected ? OPAccentColor() : OPSecondaryLabelColor();
+    BOOL hidden = (!selected && !self.selectionCircleStyle);
+    if ([self.checkLabel.text isEqualToString:text] &&
+        self.checkLabel.hidden == hidden &&
+        [self.checkLabel.textColor isEqual:color]) {
+        return;
+    }
+
+    if (!animated || OPReduceMotionEnabled()) {
+        [self.checkLabel.layer removeAllAnimations];
+        self.checkLabel.transform = CGAffineTransformIdentity;
+        self.checkLabel.alpha = 1.0;
+        self.checkLabel.text = text;
+        self.checkLabel.textColor = color;
+        self.checkLabel.hidden = hidden;
+        return;
+    }
+
+    [self.checkLabel.layer removeAllAnimations];
+    self.checkLabel.transform = CGAffineTransformIdentity;
+    if (hidden) {
+        self.checkLabel.alpha = 1.0;
+        self.checkLabel.text = text;
+        self.checkLabel.textColor = color;
+        self.checkLabel.hidden = YES;
+        return;
+    }
+
+    BOOL wasHidden = self.checkLabel.hidden;
+    self.checkLabel.hidden = NO;
+    if (wasHidden) {
+        self.checkLabel.text = text;
+        self.checkLabel.textColor = color;
+        self.checkLabel.alpha = 0.0;
+        self.checkLabel.transform = CGAffineTransformMakeScale(0.62, 0.62);
+        [UIView animateWithDuration:0.26
+                              delay:0
+             usingSpringWithDamping:0.62
+              initialSpringVelocity:0.5
+                            options:(UIViewAnimationOptionAllowUserInteraction |
+                                     UIViewAnimationOptionBeginFromCurrentState)
+                         animations:^{
+            self.checkLabel.alpha = 1.0;
+            self.checkLabel.transform = CGAffineTransformIdentity;
+        } completion:nil];
+        return;
+    }
+
+    self.checkLabel.alpha = 1.0;
+    [UIView transitionWithView:self.checkLabel
+                      duration:0.16
+                       options:(UIViewAnimationOptionTransitionCrossDissolve |
+                                UIViewAnimationOptionAllowUserInteraction)
+                    animations:^{
+        self.checkLabel.text = text;
+        self.checkLabel.textColor = color;
+    } completion:nil];
+    self.checkLabel.transform = CGAffineTransformMakeScale(0.78, 0.78);
+    [UIView animateWithDuration:0.24
+                          delay:0
+         usingSpringWithDamping:0.65
+          initialSpringVelocity:0.4
+                        options:(UIViewAnimationOptionAllowUserInteraction |
+                                 UIViewAnimationOptionBeginFromCurrentState)
+                     animations:^{
+        self.checkLabel.transform = CGAffineTransformIdentity;
+    } completion:nil];
 }
 
 - (void)setSelectionCircleStyle:(BOOL)circle
@@ -1111,14 +1384,27 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
     [NSLayoutConstraint activateConstraints:@[
         [_titleLabel.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
         [_titleLabel.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+        [_titleLabel.topAnchor constraintGreaterThanOrEqualToAnchor:self.topAnchor constant:8],
+        [_titleLabel.bottomAnchor constraintLessThanOrEqualToAnchor:self.bottomAnchor constant:-8],
         [_valueLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:_titleLabel.trailingAnchor constant:12],
         [_valueLabel.trailingAnchor constraintEqualToAnchor:_chevronLabel.leadingAnchor constant:-8],
         [_valueLabel.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+        [_valueLabel.topAnchor constraintGreaterThanOrEqualToAnchor:self.topAnchor constant:8],
+        [_valueLabel.bottomAnchor constraintLessThanOrEqualToAnchor:self.bottomAnchor constant:-8],
         [_chevronLabel.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
         [_chevronLabel.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
         [self.heightAnchor constraintGreaterThanOrEqualToConstant:44],
     ]];
+    self.isAccessibilityElement = YES;
+    self.accessibilityTraits = UIAccessibilityTraitButton;
     return self;
+}
+- (NSString *)accessibilityLabel
+{
+    if (self.valueLabel.text.length) {
+        return [NSString stringWithFormat:@"%@, %@", self.titleLabel.text ?: @"", self.valueLabel.text];
+    }
+    return self.titleLabel.text;
 }
 - (void)setHighlighted:(BOOL)highlighted
 {
@@ -1149,6 +1435,10 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
     _hintLabel = OPLabel(@"也可以把 .ipa 放进「文件」里本应用的文件夹，或长按 IPA 分享到本应用", OPFont(UIFontTextStyleCaption1, UIFontWeightRegular),
                          OPSecondaryLabelColor());
     _hintLabel.textAlignment = NSTextAlignmentCenter;
+    self.isAccessibilityElement = YES;
+    self.accessibilityTraits = UIAccessibilityTraitButton;
+    self.accessibilityLabel = _titleLabel.text;
+    self.accessibilityHint = _hintLabel.text;
 
     UIStackView *v = [[UIStackView alloc] initWithArrangedSubviews:@[_titleLabel, _hintLabel]];
     v.axis = UILayoutConstraintAxisVertical;
@@ -1161,6 +1451,8 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
         [v.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
         [v.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.leadingAnchor constant:12],
         [v.trailingAnchor constraintLessThanOrEqualToAnchor:self.trailingAnchor constant:-12],
+        [v.topAnchor constraintGreaterThanOrEqualToAnchor:self.topAnchor constant:12],
+        [v.bottomAnchor constraintLessThanOrEqualToAnchor:self.bottomAnchor constant:-12],
         [self.heightAnchor constraintGreaterThanOrEqualToConstant:92],
     ]];
 
@@ -1259,16 +1551,18 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
         [content.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor],
     ]];
 
-    UIButton *done = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButton *done = [[OPMultilineButton alloc] initWithFrame:CGRectZero];
     [done setTitle:T(@"完成") forState:UIControlStateNormal];
     [done setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     done.titleLabel.font = OPFont(UIFontTextStyleHeadline, UIFontWeightSemibold);
+    OPConfigureButtonTitle(done);
     done.backgroundColor = OPAccentColor();
     done.layer.cornerRadius = 12.0;
     done.clipsToBounds = YES;
     [done addTarget:self action:@selector(doneTapped) forControlEvents:UIControlEventTouchUpInside];
     done.translatesAutoresizingMaskIntoConstraints = NO;
-    [done.heightAnchor constraintEqualToConstant:48.0].active = YES;
+    done.contentEdgeInsets = UIEdgeInsetsMake(12, 16, 12, 16);
+    [done.heightAnchor constraintGreaterThanOrEqualToConstant:48.0].active = YES;
 
     UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:@[title, sub, scroll, done]];
     box.axis = UILayoutConstraintAxisVertical;
@@ -1309,10 +1603,13 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
 @property (nonatomic, strong) OPDropZone *dropZone;
 @property (nonatomic, strong) OPSettingRow *bundleIDRow;
 @property (nonatomic, strong) UISegmentedControl *modeControl;
+@property (nonatomic, strong) UIStackView *modeContainer;
+@property (nonatomic, strong) UIStackView *modeButtons;
+@property (nonatomic, strong) UIButton *modeNormalButton;
+@property (nonatomic, strong) UIButton *modeInjectButton;
 @property (nonatomic, strong) UILabel *modeHint;
 @property (nonatomic, strong) NSArray<NSString *> *files;
 @property (nonatomic, strong) NSString *selectedPath;
-@property (nonatomic, strong) NSString *lastOutput;
 @property (nonatomic, strong) NSMutableString *logText;
 @property (nonatomic, assign) BOOL busy;
 @property (nonatomic, strong) NSMutableArray<OPFileRow *> *rows;
@@ -1323,16 +1620,30 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
 @property (nonatomic, weak) OPFileRow *openRow;
 @property (nonatomic, copy) NSString *pendingImport;
 @property (nonatomic, assign) BOOL selecting;
+@property (nonatomic, assign) NSUInteger selectionTransitionID;
 @property (nonatomic, assign) BOOL batchRunning;
+@property (nonatomic, assign) NSUInteger batchIndex;
+@property (nonatomic, assign) NSUInteger batchTotal;
 @property (nonatomic, assign) int lastProgressBucket;
+@property (nonatomic, assign) BOOL cancelling;
+@property (nonatomic, assign) BOOL progressTracking;
+@property (nonatomic, assign) CFAbsoluteTime progressStartTime;
+@property (nonatomic, assign) NSTimeInterval smoothedETA;
+@property (nonatomic, assign) NSInteger lastAnnouncedProgressBucket;
+@property (nonatomic, copy) NSString *progressContextText;
+@property (nonatomic, copy) NSString *progressStepText;
+@property (nonatomic, copy) NSString *progressTimeText;
+@property (nonatomic, strong) NSTimer *progressTimer;
 @property (nonatomic, strong) NSMutableSet<NSString *> *selection;
 @property (nonatomic, strong) UIBarButtonItem *selectItem;
-@property (nonatomic, strong) UIBarButtonItem *selectImageItem;
 @property (nonatomic, strong) UIBarButtonItem *selectDoneItem;
 @property (nonatomic, strong) UIBarButtonItem *refreshItem;
+@property (nonatomic, strong) UIBarButtonItem *cancelItem;
 @property (nonatomic, strong) UIBarButtonItem *languageItem;
 @property (nonatomic, strong) UIBarButtonItem *githubItem;
 @property (nonatomic, strong) UIView *batchBar;
+@property (nonatomic, strong) UIStackView *batchRow;
+@property (nonatomic, strong) UIStackView *batchButtonRow;
 @property (nonatomic, strong) UILabel *batchLabel;
 @property (nonatomic, strong) UIButton *batchProcessButton;
 @property (nonatomic, strong) UIButton *batchDeleteButton;
@@ -1389,7 +1700,14 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
         [_chevronLabel.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
         [self.heightAnchor constraintGreaterThanOrEqualToConstant:44],
     ]];
+    self.isAccessibilityElement = YES;
+    self.accessibilityTraits = UIAccessibilityTraitButton;
     return self;
+}
+
+- (NSString *)accessibilityLabel
+{
+    return self.titleLabel.text;
 }
 
 - (void)setHighlighted:(BOOL)highlighted
@@ -1494,35 +1812,42 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
     _text.textContainerInset = UIEdgeInsetsMake(14, 12, 14, 12);
     _text.textColor = OPLabelColor();
     _text.font = OPFont(UIFontTextStyleSubheadline, UIFontWeightRegular);
+    _text.adjustsFontForContentSizeCategory = YES;
     _text.text = self.notes.length ? self.notes : T(@"这个版本没有写更新日志。");
 
-    UIButton *update = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButton *update = [[OPMultilineButton alloc] initWithFrame:CGRectZero];
     [update setTitle:T(@"更新") forState:UIControlStateNormal];
     [update setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     update.titleLabel.font = OPFont(UIFontTextStyleHeadline, UIFontWeightSemibold);
+    OPConfigureButtonTitle(update);
     update.backgroundColor = OPAccentColor();
     update.layer.cornerRadius = 12.0;
     update.clipsToBounds = YES;
     [update addTarget:self action:@selector(updateTapped) forControlEvents:UIControlEventTouchUpInside];
     update.translatesAutoresizingMaskIntoConstraints = NO;
-    [update.heightAnchor constraintEqualToConstant:50.0].active = YES;
+    update.contentEdgeInsets = UIEdgeInsetsMake(12, 16, 12, 16);
+    [update.heightAnchor constraintGreaterThanOrEqualToConstant:50.0].active = YES;
 
-    UIButton *skip = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButton *skip = [[OPMultilineButton alloc] initWithFrame:CGRectZero];
     [skip setTitle:T(@"此版本不再提醒") forState:UIControlStateNormal];
     [skip setTitleColor:OPAccentColor() forState:UIControlStateNormal];
     skip.titleLabel.font = OPFont(UIFontTextStyleSubheadline, UIFontWeightSemibold);
+    OPConfigureButtonTitle(skip);
     skip.layer.cornerRadius = 12.0;
     skip.layer.borderWidth = 1.0;
     skip.layer.borderColor = OPAccentColor().CGColor;
     [skip addTarget:self action:@selector(skipTapped) forControlEvents:UIControlEventTouchUpInside];
     skip.translatesAutoresizingMaskIntoConstraints = NO;
-    [skip.heightAnchor constraintEqualToConstant:50.0].active = YES;
-    UIButton *later = [UIButton buttonWithType:UIButtonTypeSystem];
+    skip.contentEdgeInsets = UIEdgeInsetsMake(12, 16, 12, 16);
+    [skip.heightAnchor constraintGreaterThanOrEqualToConstant:50.0].active = YES;
+    UIButton *later = [[OPMultilineButton alloc] initWithFrame:CGRectZero];
     [later setTitle:T(@"忽略") forState:UIControlStateNormal];
+    [later setTitleColor:OPAccentColor() forState:UIControlStateNormal];
     later.titleLabel.font = OPFont(UIFontTextStyleBody, UIFontWeightRegular);
+    OPConfigureButtonTitle(later);
     [later addTarget:self action:@selector(laterTapped) forControlEvents:UIControlEventTouchUpInside];
     later.translatesAutoresizingMaskIntoConstraints = NO;
-    [later.heightAnchor constraintEqualToConstant:44.0].active = YES;
+    [later.heightAnchor constraintGreaterThanOrEqualToConstant:44.0].active = YES;
 
     UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:@[title, _text, update, skip, later]];
     box.axis = UILayoutConstraintAxisVertical;
@@ -1545,8 +1870,17 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
 {
     [super viewWillLayoutSubviews];
     BOOL wide = self.view.bounds.size.width > 560.0;
+    CGFloat sheetHeight = 520.0;
+    if (@available(iOS 11.0, *)) {
+        sheetHeight = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleBody]
+                       scaledValueForValue:sheetHeight];
+        if (self.view.window) {
+            CGFloat maxHeight = CGRectGetHeight(self.view.window.bounds) - 80.0;
+            if (maxHeight > 300.0) sheetHeight = MIN(sheetHeight, maxHeight);
+        }
+    }
     self.preferredContentSize = CGSizeMake(wide ? 480 : self.view.bounds.size.width,
-                                           wide ? 520 : self.view.bounds.size.height);
+                                           wide ? sheetHeight : self.view.bounds.size.height);
 }
 
 - (void)updateTapped { [self finish:self.onUpdate]; }
@@ -1560,6 +1894,11 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
 @end
 
 @implementation OPViewController
+
+- (void)dealloc
+{
+    [_progressTimer invalidate];
+}
 
 - (void)viewDidLoad
 {
@@ -1585,19 +1924,25 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
                                                            style:UIBarButtonItemStylePlain
                                                           target:self
                                                           action:@selector(toggleSelecting)];
-    if (@available(iOS 13.0, *)) {
-        UIImage *icon = [UIImage systemImageNamed:@"checkmark.circle"];
-        if (icon) {
-            self.selectImageItem = [[UIBarButtonItem alloc] initWithImage:icon
-                                                                   style:UIBarButtonItemStylePlain
-                                                                  target:self
-                                                                  action:@selector(toggleSelecting)];
-            self.selectImageItem.accessibilityLabel = T(@"选择");
-        }
+    self.cancelItem = [[UIBarButtonItem alloc] initWithTitle:T(@"取消")
+                                                      style:UIBarButtonItemStylePlain
+                                                     target:self
+                                                     action:@selector(cancelTapped)];
+    [self updateRightBarItems];
+    UIImage *globe = nil;
+    if (@available(iOS 13.0, *)) globe = [UIImage systemImageNamed:@"globe"];
+    if (globe) {
+        self.languageItem = [[UIBarButtonItem alloc] initWithImage:globe
+                                                             style:UIBarButtonItemStylePlain
+                                                            target:self
+                                                            action:@selector(languageTapped)];
+    } else {
+        self.languageItem = [[UIBarButtonItem alloc] initWithTitle:@"文A"
+                                                             style:UIBarButtonItemStylePlain
+                                                            target:self
+                                                            action:@selector(languageTapped)];
     }
-    self.navigationItem.rightBarButtonItems = @[refresh, self.selecting ? self.selectDoneItem : self.selectItem];
-    self.languageItem = [[UIBarButtonItem alloc] initWithTitle:@"文A" style:UIBarButtonItemStylePlain
-                                                        target:self action:@selector(languageTapped)];
+    self.languageItem.accessibilityLabel = T(@"语言");
     self.githubItem = [self githubBarItem];
     self.navigationItem.leftBarButtonItems = @[self.languageItem, self.githubItem];
 
@@ -1653,7 +1998,7 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
                                              selector:@selector(handleShareDebugNotification:)
                                                  name:@"OPShareDebugLog"
                                                object:nil];
-    [self updateSelectItemAppearance];
+    [self updateRightBarItems];
     [self rescan];
     if (!self.suppressUpdateCheck) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
@@ -1676,8 +2021,16 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
 {
     [super traitCollectionDidChange:previousTraitCollection];
     if (@available(iOS 10.0, *)) {
-        if (previousTraitCollection &&
-            previousTraitCollection.horizontalSizeClass != self.traitCollection.horizontalSizeClass) {
+        BOOL sizeClassChanged = previousTraitCollection &&
+            previousTraitCollection.horizontalSizeClass != self.traitCollection.horizontalSizeClass;
+        BOOL textSizeChanged = previousTraitCollection &&
+            ![previousTraitCollection.preferredContentSizeCategory
+              isEqualToString:self.traitCollection.preferredContentSizeCategory];
+        if (sizeClassChanged || textSizeChanged) {
+            if (textSizeChanged) {
+                [self updateModeStyleForContentSize];
+                [self updateBatchBarLayoutForContentSize];
+            }
             [self layoutSections];
         }
     }
@@ -1696,8 +2049,11 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
 - (void)layoutSections
 {
     if (!self.stack) return;
-    BOOL wide = (self.traitCollection.horizontalSizeClass == UIUserInterfaceSizeClassRegular) ||
-                CGRectGetWidth(self.view.bounds) >= 700.0;
+    BOOL accessibilityText = OPLargeTextLayout(self.traitCollection.preferredContentSizeCategory);
+    /* 超大字号时优先保证可读性：即使 iPad / 展开的折叠屏也改用单列 */
+    BOOL wide = !accessibilityText &&
+                ((self.traitCollection.horizontalSizeClass == UIUserInterfaceSizeClassRegular) ||
+                 CGRectGetWidth(self.view.bounds) >= 700.0);
 
     for (UIView *v in [self.stack.arrangedSubviews copy]) {
         [self.stack removeArrangedSubview:v];
@@ -1817,6 +2173,7 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
     }
     [info addTarget:self action:@selector(showShareImportHelp) forControlEvents:UIControlEventTouchUpInside];
     [info setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    info.contentEdgeInsets = UIEdgeInsetsMake(10, 10, 10, 10);
     info.accessibilityLabel = T(@"从其他 App 分享导入");
 
     UIStackView *headRow = [[UIStackView alloc] initWithArrangedSubviews:@[head, info]];
@@ -1840,11 +2197,27 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
 
     self.modeControl = [[UISegmentedControl alloc] initWithItems:@[T(@"仅去 OreUI"), T(@"去 OreUI + 注入")]];
     self.modeControl.translatesAutoresizingMaskIntoConstraints = NO;
-    self.modeControl.selectedSegmentIndex = 0;
+    self.modeControl.selectedSegmentIndex =
+        [[NSUserDefaults standardUserDefaults] integerForKey:@"OPLastMode"] == OPInjectModeIndex
+        ? OPInjectModeIndex : 0;
     if (@available(iOS 13.0, *)) {
         self.modeControl.selectedSegmentTintColor = OPCardBG();
     }
     [self.modeControl addTarget:self action:@selector(modeChanged) forControlEvents:UIControlEventValueChanged];
+
+    /* 超大字号下，分段控件的标题不会跟着放大；换成两个可换行的按钮 */
+    self.modeNormalButton = [self modeChoiceButton:0];
+    self.modeInjectButton = [self modeChoiceButton:OPInjectModeIndex];
+    self.modeButtons = [[UIStackView alloc] initWithArrangedSubviews:
+                        @[self.modeNormalButton, self.modeInjectButton]];
+    self.modeButtons.axis = UILayoutConstraintAxisVertical;
+    self.modeButtons.spacing = 8.0;
+    self.modeButtons.translatesAutoresizingMaskIntoConstraints = NO;
+    self.modeContainer = [[UIStackView alloc] initWithArrangedSubviews:
+                          @[self.modeControl, self.modeButtons]];
+    self.modeContainer.axis = UILayoutConstraintAxisVertical;
+    self.modeContainer.spacing = 8.0;
+    self.modeContainer.translatesAutoresizingMaskIntoConstraints = NO;
 
     self.modeHint = OPLabel(@"", OPFont(UIFontTextStyleCaption1, UIFontWeightRegular), OPSecondaryLabelColor());
 
@@ -1863,6 +2236,9 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
     self.progress.layer.cornerRadius = 3.0;
     self.progress.clipsToBounds = YES;
     self.progress.hidden = YES;
+    self.progress.isAccessibilityElement = YES;
+    self.progress.accessibilityLabel = T(@"处理进度");
+    self.progress.accessibilityValue = @"0%";
     [self.progress.heightAnchor constraintEqualToConstant:6.0].active = YES;
 
     self.statusLabel = OPLabel(@"还没有 IPA，先在上面选一个。", OPFont(UIFontTextStyleFootnote, UIFontWeightRegular),
@@ -1884,6 +2260,7 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
     self.logView.backgroundColor = [UIColor clearColor];
     self.logView.textColor = OPSecondaryLabelColor();
     self.logView.font = OPmonoFont(12.0);
+    self.logView.adjustsFontForContentSizeCategory = YES;
     self.logView.textContainerInset = UIEdgeInsetsZero;
     self.logView.scrollEnabled = YES;
     self.logView.hidden = YES;
@@ -1891,19 +2268,20 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
     self.logHeightConstraint.active = YES;
 
     UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:
-                        @[head, self.modeControl, self.modeHint, self.bundleIDRow,
+                        @[head, self.modeContainer, self.modeHint, self.bundleIDRow,
                           self.startButton, self.progress, self.statusLabel,
                           self.logHeader, self.logView]];
     box.axis = UILayoutConstraintAxisVertical;
     box.spacing = 12.0;
     [box setCustomSpacing:10.0 afterView:head];
-    [box setCustomSpacing:8.0 afterView:self.modeControl];
+    [box setCustomSpacing:8.0 afterView:self.modeContainer];
     [box setCustomSpacing:18.0 afterView:self.modeHint];   /* 用留白分组，不再用细线 */
     [box setCustomSpacing:14.0 afterView:self.bundleIDRow];
     [box setCustomSpacing:16.0 afterView:self.startButton];
     [box setCustomSpacing:8.0 afterView:self.progress];
     [box setCustomSpacing:18.0 afterView:self.statusLabel];
     [box setCustomSpacing:8.0 afterView:self.logHeader];
+    [self updateModeStyleForContentSize];
     [self updateModeHint];
     [self updateBundleIDButton];
     return OPCard(box);
@@ -2003,7 +2381,8 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
         NSString *raw = a.textFields.firstObject.text ?: @"";
         NSString *value = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         if (value.length > 0 && ![value containsString:@"."]) {
-            [weakSelf presentError:T(@"包名要像 com.example.minecraft 这样，至少包含一个点")];
+            [weakSelf presentError:T(@"包名要像 com.example.minecraft 这样，至少包含一个点")
+                              title:T(@"无法处理")];
             return;
         }
         [weakSelf applyBundleID:(value.length ? value : nil) remember:(value.length > 0)];
@@ -2015,8 +2394,65 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
 {
     [[NSUserDefaults standardUserDefaults] setInteger:self.modeControl.selectedSegmentIndex
                                                forKey:@"OPLastMode"];
+    [self updateModeChoiceStyles];
     [self updateModeHint];
     OPDebug(@"切换模式 -> %ld", (long)self.modeControl.selectedSegmentIndex);
+}
+
+- (UIButton *)modeChoiceButton:(NSInteger)mode
+{
+    UIButton *b = [[OPMultilineButton alloc] initWithFrame:CGRectZero];
+    b.translatesAutoresizingMaskIntoConstraints = NO;
+    [b setTitle:(mode == OPInjectModeIndex ? T(@"去 OreUI + 注入") : T(@"仅去 OreUI"))
+        forState:UIControlStateNormal];
+    b.titleLabel.font = OPFont(UIFontTextStyleBody, UIFontWeightSemibold);
+    OPConfigureButtonTitle(b);
+    b.contentEdgeInsets = UIEdgeInsetsMake(12, 16, 12, 16);
+    b.layer.cornerRadius = 12.0;
+    if (@available(iOS 13.0, *)) b.layer.cornerCurve = @"continuous";
+    b.tag = mode;
+    [b addTarget:self action:@selector(modeChoiceTapped:) forControlEvents:UIControlEventTouchUpInside];
+    [b.heightAnchor constraintGreaterThanOrEqualToConstant:50.0].active = YES;
+    return b;
+}
+
+- (void)modeChoiceTapped:(UIButton *)sender
+{
+    NSInteger mode = (sender.tag == OPInjectModeIndex) ? OPInjectModeIndex : 0;
+    if (self.modeControl.selectedSegmentIndex == mode) return;
+    self.modeControl.selectedSegmentIndex = mode;
+    [self modeChanged];
+}
+
+- (void)updateModeChoiceStyles
+{
+    if (!self.modeNormalButton || !self.modeInjectButton) return;
+    NSInteger selected = self.modeControl.selectedSegmentIndex;
+    for (UIButton *b in @[self.modeNormalButton, self.modeInjectButton]) {
+        if (!b) continue;
+        BOOL on = (b.tag == selected);
+        b.backgroundColor = on ? OPAccentColor() : OPCardBG();
+        [b setTitleColor:(on ? [UIColor whiteColor] : OPAccentColor())
+                forState:UIControlStateNormal];
+        b.layer.borderWidth = on ? 0.0 : 1.0;
+        b.layer.borderColor = OPAccentColor().CGColor;
+        b.accessibilityTraits = UIAccessibilityTraitButton |
+            (on ? UIAccessibilityTraitSelected : 0);
+    }
+}
+
+- (void)updateModeStyleForContentSize
+{
+    if (!self.modeControl || !self.modeButtons ||
+        !self.modeNormalButton || !self.modeInjectButton) return;
+    BOOL accessibilityText = OPLargeTextLayout(self.traitCollection.preferredContentSizeCategory);
+    self.modeControl.hidden = accessibilityText;
+    self.modeButtons.hidden = !accessibilityText;
+    self.modeNormalButton.enabled = !self.busy;
+    self.modeInjectButton.enabled = !self.busy;
+    self.modeNormalButton.alpha = self.busy ? 0.45 : 1.0;
+    self.modeInjectButton.alpha = self.busy ? 0.45 : 1.0;
+    if (accessibilityText) [self updateModeChoiceStyles];
 }
 
 - (void)updateModeHint
@@ -2043,7 +2479,7 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
         self.logView.hidden = !self.logExpanded;
         [self.view layoutIfNeeded];
     };
-    if (animated) {
+    if (animated && !OPReduceMotionEnabled()) {
         [UIView animateWithDuration:0.22 animations:apply];
     } else {
         apply();
@@ -2054,11 +2490,12 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
 
 - (UIButton *)filledButton:(NSString *)title action:(SEL)action
 {
-    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButton *b = [[OPMultilineButton alloc] initWithFrame:CGRectZero];
     b.translatesAutoresizingMaskIntoConstraints = NO;
     [b setTitle:T(title) forState:UIControlStateNormal];
     [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     b.titleLabel.font = OPFont(UIFontTextStyleHeadline, UIFontWeightSemibold);
+    OPConfigureButtonTitle(b);
     b.backgroundColor = OPAccentColor();
     b.layer.cornerRadius = 12.0;
     if (@available(iOS 13.0, *)) b.layer.cornerCurve = @"continuous";
@@ -2070,11 +2507,12 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
 
 - (UIButton *)borderedButton:(NSString *)title action:(SEL)action
 {
-    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButton *b = [[OPMultilineButton alloc] initWithFrame:CGRectZero];
     b.translatesAutoresizingMaskIntoConstraints = NO;
     [b setTitle:T(title) forState:UIControlStateNormal];
     [b setTitleColor:OPAccentColor() forState:UIControlStateNormal];
     b.titleLabel.font = OPFont(UIFontTextStyleBody, UIFontWeightSemibold);
+    OPConfigureButtonTitle(b);
     b.layer.cornerRadius = 12.0;
     b.layer.borderWidth = 1.0;
     b.layer.borderColor = OPAccentColor().CGColor;
@@ -2219,7 +2657,7 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
 {
     if (self.busy) {
         [row closeSwipeAnimated:YES];
-        [self presentError:T(@"处理中，先等这一轮结束再删")];
+        [self presentError:T(@"处理中，先等这一轮结束再删") title:T(@"无法处理")];
         return;
     }
     NSUInteger idx = [self.rows indexOfObject:row];
@@ -2228,7 +2666,8 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
     NSError *err = nil;
     if (![[NSFileManager defaultManager] removeItemAtPath:path error:&err]) {
         [row closeSwipeAnimated:YES];
-        [self presentError:OPF(@"删除失败：%@", err.localizedDescription ?: T(@"未知错误"))];
+        [self presentError:OPF(@"删除失败：%@", err.localizedDescription ?: T(@"未知错误"))
+                      title:T(@"删除失败")];
         return;
     }
     OPDebugUI(@"删除 %@（%.1f MB）", path.lastPathComponent,
@@ -2254,14 +2693,15 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
     if (idx == NSNotFound || idx >= self.files.count) return;
     NSString *path = self.files[idx];
     if (self.selecting) {
-        if ([self.selection containsObject:path]) [self.selection removeObject:path];
-        else [self.selection addObject:path];
-        [self syncRowsForSelecting];
+        BOOL on = ![self.selection containsObject:path];
+        if (on) [self.selection addObject:path];
+        else [self.selection removeObject:path];
+        [row setSelectedState:on animated:YES];
         [self updateBatchBar];
         return;
     }
     self.selectedPath = path;
-    [self syncSelection];
+    [self syncSelectionAnimated:YES];
     [self updateActionState];
 }
 
@@ -2295,15 +2735,29 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
 
 - (void)syncSelection
 {
+    [self syncSelectionAnimated:NO];
+}
+
+- (void)syncSelectionAnimated:(BOOL)animated
+{
     for (NSUInteger i = 0; i < self.rows.count; i++) {
         BOOL sel = (i < self.files.count) && [self.files[i] isEqualToString:self.selectedPath ?: @""];
-        [self.rows[i] setSelectedState:sel];
+        [self.rows[i] setSelectedState:sel animated:animated];
     }
 }
 
 - (void)updateActionState
 {
-    self.selectImageItem.enabled = !self.busy;
+    [self updateActionStateAnimated:NO];
+}
+
+- (void)updateActionStateAnimated:(BOOL)animated
+{
+    [self updateRightBarItems];
+    if (!self.busy) {
+        self.cancelItem.enabled = YES;
+        OPCancelReset();
+    }
     self.selectItem.enabled = !self.busy;
     if (self.busy) self.progress.hidden = NO;   /* 处理中进度条必须可见 */
     [self updateBatchBar];
@@ -2321,7 +2775,17 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
     self.startButton.alpha = has ? 1.0 : 0.4;
 
     BOOL idle = !self.busy;
+    /* 处理可能要几分钟：保持屏幕常亮，避免自动锁屏把 App 送进后台 */
+    if ([UIApplication sharedApplication].idleTimerDisabled != !idle) {
+        [UIApplication sharedApplication].idleTimerDisabled = !idle;
+    }
+    self.languageItem.enabled = idle;
+    self.githubItem.enabled = idle;
     self.modeControl.enabled = idle;
+    self.modeNormalButton.enabled = idle;
+    self.modeInjectButton.enabled = idle;
+    self.modeNormalButton.alpha = idle ? 1.0 : 0.45;
+    self.modeInjectButton.alpha = idle ? 1.0 : 0.45;
     self.bundleIDRow.enabled = idle;
     self.bundleIDRow.alpha = idle ? 1.0 : 0.45;
     self.dropZone.enabled = idle;
@@ -2330,6 +2794,226 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
         r.userInteractionEnabled = idle;
         r.swipeEnabled = idle && !self.selecting;
     }
+    [self applySelectionVisibilityAnimated:animated];
+}
+
+- (void)applySelectionVisibilityAnimated:(BOOL)animated
+{
+    BOOL showBar = self.selecting;
+    BOOL showStart = !self.selecting;
+    BOOL showStatus = !(self.selecting && !self.busy);
+    BOOL reduce = OPReduceMotionEnabled();
+
+    self.selectionTransitionID++;
+    NSUInteger generation = self.selectionTransitionID;
+
+    if (!animated || reduce) {
+        [self.startButton.layer removeAllAnimations];
+        [self.statusLabel.layer removeAllAnimations];
+        [self.batchBar.layer removeAllAnimations];
+        self.startButton.hidden = !showStart;
+        self.startButton.alpha = showStart ? (self.startButton.enabled ? 1.0 : 0.4) : 1.0;
+        self.statusLabel.hidden = !showStatus;
+        self.statusLabel.alpha = 1.0;
+        self.batchBar.hidden = !showBar;
+        self.batchBar.alpha = 1.0;
+        self.batchBar.transform = CGAffineTransformIdentity;
+        [self updateScrollInsets];
+        return;
+    }
+
+    if (showBar) {
+        /* 进入多选：底部操作条滑入，主操作区和单文件状态淡出后再收起 */
+        if (self.batchBar.hidden) {
+            self.batchBar.hidden = NO;
+            self.batchBar.alpha = 0.0;
+            self.batchBar.transform = CGAffineTransformMakeTranslation(0, 18.0);
+        }
+        if (self.startButton.hidden) {
+            self.startButton.hidden = NO;
+            self.startButton.alpha = 0.0;
+        }
+        if (self.statusLabel.hidden) {
+            self.statusLabel.hidden = NO;
+            self.statusLabel.alpha = 0.0;
+        }
+        [UIView animateWithDuration:0.18
+                              delay:0
+                            options:(UIViewAnimationOptionCurveEaseOut |
+                                     UIViewAnimationOptionBeginFromCurrentState |
+                                     UIViewAnimationOptionAllowUserInteraction)
+                         animations:^{
+            self.batchBar.alpha = 1.0;
+            self.batchBar.transform = CGAffineTransformIdentity;
+            self.startButton.alpha = 0.0;
+            self.statusLabel.alpha = 0.0;
+        } completion:^(BOOL finished) {
+            if (generation != self.selectionTransitionID || !self.selecting) return;
+            self.startButton.hidden = YES;
+            self.statusLabel.hidden = YES;
+            self.startButton.alpha = 1.0;
+            self.statusLabel.alpha = 1.0;
+            [UIView animateWithDuration:0.16
+                                  delay:0
+                                options:(UIViewAnimationOptionCurveEaseInOut |
+                                         UIViewAnimationOptionBeginFromCurrentState |
+                                         UIViewAnimationOptionAllowUserInteraction)
+                             animations:^{
+                [self.view layoutIfNeeded];
+            } completion:^(BOOL finished) {
+                if (generation == self.selectionTransitionID) [self updateScrollInsets];
+            }];
+        }];
+        return;
+    }
+
+    /* 退出多选：底部操作条滑出，主操作区和单文件状态淡入并展开 */
+    if (self.batchBar.hidden) {
+        self.batchBar.hidden = NO;
+        self.batchBar.alpha = 0.0;
+        self.batchBar.transform = CGAffineTransformMakeTranslation(0, 18.0);
+    }
+    if (self.startButton.hidden) {
+        self.startButton.hidden = NO;
+        self.startButton.alpha = 0.0;
+    }
+    if (self.statusLabel.hidden) {
+        self.statusLabel.hidden = NO;
+        self.statusLabel.alpha = 0.0;
+    }
+    CGFloat startTarget = self.startButton.enabled ? 1.0 : 0.4;
+    [UIView animateWithDuration:0.24
+                          delay:0
+                        options:(UIViewAnimationOptionCurveEaseOut |
+                                 UIViewAnimationOptionBeginFromCurrentState |
+                                 UIViewAnimationOptionAllowUserInteraction)
+                     animations:^{
+        self.startButton.alpha = startTarget;
+        self.statusLabel.alpha = 1.0;
+        self.batchBar.alpha = 0.0;
+        self.batchBar.transform = CGAffineTransformMakeTranslation(0, 18.0);
+        [self.view layoutIfNeeded];
+    } completion:^(BOOL finished) {
+        if (generation != self.selectionTransitionID || self.selecting) return;
+        self.batchBar.hidden = YES;
+        self.batchBar.alpha = 1.0;
+        self.batchBar.transform = CGAffineTransformIdentity;
+        [self updateScrollInsets];
+    }];
+}
+
+- (void)updateRightBarItems
+{
+    if (self.busy) {
+        self.navigationItem.rightBarButtonItems = @[self.cancelItem];
+    } else {
+        self.navigationItem.rightBarButtonItems = @[self.refreshItem,
+            self.selecting ? self.selectDoneItem : self.selectItem];
+    }
+}
+
+- (void)cancelTapped
+{
+    if (!self.busy || !self.cancelItem.enabled) return;
+    self.cancelling = YES;
+    self.cancelItem.enabled = NO;
+    OPCancelRequest();
+    self.statusLabel.text = T(@"正在取消…");
+    [self appendLog:T(@"正在取消…")];
+    OPDebugUI(@"用户请求取消处理");
+}
+
+- (void)beginProgressTrackingWithContext:(NSString *)context announcement:(NSString *)announcement
+{
+    [self.progressTimer invalidate];
+    self.progressTracking = YES;
+    self.cancelling = NO;
+    self.progressStartTime = CFAbsoluteTimeGetCurrent();
+    self.smoothedETA = 0;
+    self.lastAnnouncedProgressBucket = 0;
+    self.progressContextText = context;
+    self.progressStepText = T(@"准备中…");
+    self.progressTimeText = nil;
+    self.progress.accessibilityValue = @"0%";
+    [self updateProgressTime];
+    __weak typeof(self) weakSelf = self;
+    self.progressTimer = [NSTimer timerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *timer) {
+        [weakSelf progressTimerFired:timer];
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:self.progressTimer forMode:NSRunLoopCommonModes];
+    if (announcement.length) [self announce:announcement];
+}
+
+- (void)stopProgressTracking
+{
+    self.progressTracking = NO;
+    self.cancelling = NO;
+    [self.progressTimer invalidate];
+    self.progressTimer = nil;
+    self.progressContextText = nil;
+    self.progressStepText = nil;
+    self.progressTimeText = nil;
+    self.smoothedETA = 0;
+    self.lastAnnouncedProgressBucket = 0;
+}
+
+- (void)progressTimerFired:(NSTimer *)timer
+{
+    if (!self.busy || !self.progressTracking) {
+        [timer invalidate];
+        return;
+    }
+    if (self.cancelling) return;
+    [self updateProgressTime];
+}
+
+- (void)updateProgressTime
+{
+    if (!self.progressTracking) return;
+    NSTimeInterval elapsed = CFAbsoluteTimeGetCurrent() - self.progressStartTime;
+    if (elapsed < 0) elapsed = 0;
+    float p = self.progress.progress;
+    if (p < 0.0f) p = 0.0f;
+    if (p > 1.0f) p = 1.0f;
+    NSString *remaining = T(@"计算中…");
+    if (p >= 0.05f && elapsed >= 2.0) {
+        NSTimeInterval eta = elapsed * (1.0 - p) / p;
+        if (eta < 0) eta = 0;
+        if (eta > 99.0 * 3600.0) eta = 99.0 * 3600.0;
+        if (self.smoothedETA <= 0) self.smoothedETA = eta;
+        else self.smoothedETA = self.smoothedETA * 0.7 + eta * 0.3;
+        remaining = OPDurationString(self.smoothedETA, YES);
+        if (p >= 0.995f) remaining = OPDurationString(0, YES);
+    }
+    self.progressTimeText = OPF(@"已用 %@ · 预计剩余 %@", OPDurationString(elapsed, NO), remaining);
+    [self updateBusyStatusLabel];
+}
+
+- (void)updateBusyStatusLabel
+{
+    if (!self.busy || self.cancelling) return;
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    if (self.progressContextText.length) [lines addObject:self.progressContextText];
+    if (self.progressStepText.length) [lines addObject:self.progressStepText];
+    if (self.progressTimeText.length) [lines addObject:self.progressTimeText];
+    self.statusLabel.text = [lines componentsJoinedByString:@"\n"];
+}
+
+- (void)announce:(NSString *)text
+{
+    if (text.length == 0 || !UIAccessibilityIsVoiceOverRunning()) return;
+    UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, text);
+}
+
+- (void)announceProgressIfNeeded:(float)overall
+{
+    if (!UIAccessibilityIsVoiceOverRunning()) return;
+    NSInteger bucket = (NSInteger)floorf(overall * 4.0f);
+    if (bucket < 1) return;
+    if (bucket > 3) bucket = 3;   /* 100% 的播报留给完成状态 */
+    if (bucket <= self.lastAnnouncedProgressBucket) return;
+    self.lastAnnouncedProgressBucket = bucket;
+    [self announce:OPF(@"处理进度 %d%%", (int)(bucket * 25))];
 }
 
 /* ---- actions ---- */
@@ -2353,32 +3037,52 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
     self.batchProcessButton = [self filledButton:@"处理选中" action:@selector(batchProcessTapped)];
     self.batchDeleteButton = [self borderedButton:@"删除选中" action:@selector(batchDeleteTapped)];
     for (UIButton *b in @[self.batchProcessButton, self.batchDeleteButton]) {
-        [b setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-        [b setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+        [b setContentHuggingPriority:UILayoutPriorityDefaultHigh forAxis:UILayoutConstraintAxisHorizontal];
+        [b setContentCompressionResistancePriority:UILayoutPriorityDefaultHigh forAxis:UILayoutConstraintAxisHorizontal];
     }
-    /* 等按钮进了同一个层级再加等宽约束（否则会抛 “no common ancestor”） */
+    self.batchButtonRow = [[UIStackView alloc] initWithArrangedSubviews:
+                           @[self.batchProcessButton, self.batchDeleteButton]];
+    self.batchButtonRow.axis = UILayoutConstraintAxisHorizontal;
+    self.batchButtonRow.spacing = 10.0;
+    self.batchButtonRow.distribution = UIStackViewDistributionFillEqually;
+    self.batchButtonRow.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.batchButtonRow setContentHuggingPriority:UILayoutPriorityDefaultHigh
+                                           forAxis:UILayoutConstraintAxisHorizontal];
+    [self.batchButtonRow setContentCompressionResistancePriority:UILayoutPriorityDefaultHigh
+                                                         forAxis:UILayoutConstraintAxisHorizontal];
 
-    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:
-                        @[self.batchLabel, self.batchProcessButton, self.batchDeleteButton]];
-    row.axis = UILayoutConstraintAxisHorizontal;
-    row.spacing = 10.0;
-    row.alignment = UIStackViewAlignmentCenter;
-    row.translatesAutoresizingMaskIntoConstraints = NO;
-    [bar addSubview:row];
+    self.batchRow = [[UIStackView alloc] initWithArrangedSubviews:
+                     @[self.batchLabel, self.batchButtonRow]];
+    self.batchRow.axis = UILayoutConstraintAxisHorizontal;
+    self.batchRow.spacing = 10.0;
+    self.batchRow.alignment = UIStackViewAlignmentCenter;
+    self.batchRow.translatesAutoresizingMaskIntoConstraints = NO;
+    [bar addSubview:self.batchRow];
     [self.view addSubview:bar];
-    [self.batchProcessButton.widthAnchor constraintEqualToAnchor:self.batchDeleteButton.widthAnchor].active = YES;
 
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
         [bar.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
         [bar.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
         [bar.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
-        [row.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:16],
-        [row.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor constant:-16],
-        [row.topAnchor constraintEqualToAnchor:bar.topAnchor constant:10],
-        [row.bottomAnchor constraintEqualToAnchor:bar.bottomAnchor constant:-10],
+        [self.batchRow.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:16],
+        [self.batchRow.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor constant:-16],
+        [self.batchRow.topAnchor constraintEqualToAnchor:bar.topAnchor constant:10],
+        [self.batchRow.bottomAnchor constraintEqualToAnchor:bar.bottomAnchor constant:-10],
     ]];
     self.batchBar = bar;
+    [self updateBatchBarLayoutForContentSize];
+}
+
+- (void)updateBatchBarLayoutForContentSize
+{
+    if (!self.batchRow) return;
+    BOOL large = OPLargeTextLayout(self.traitCollection.preferredContentSizeCategory);
+    self.batchRow.axis = large ? UILayoutConstraintAxisVertical : UILayoutConstraintAxisHorizontal;
+    self.batchRow.alignment = large ? UIStackViewAlignmentFill : UIStackViewAlignmentCenter;
+    self.batchRow.spacing = large ? 8.0 : 10.0;
+    self.batchLabel.textAlignment = large ? NSTextAlignmentCenter : NSTextAlignmentLeft;
+    [self updateScrollInsets];
 }
 
 - (void)toggleSelecting
@@ -2386,16 +3090,9 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
     if (self.busy) return;
     self.selecting = !self.selecting;
     OPDebugUI(@"多选模式 %@", self.selecting ? @"进入" : @"退出");
-    [self updateSelectItemAppearance];
     if (!self.selecting) [self.selection removeAllObjects];
     [self syncRowsForSelecting];
-    [self updateBatchBar];
-}
-
-- (void)updateSelectItemAppearance
-{
-    UIBarButtonItem *item = self.selecting ? self.selectDoneItem : self.selectItem;
-    self.navigationItem.rightBarButtonItems = @[self.refreshItem, item];
+    [self updateActionStateAnimated:YES];
 }
 
 - (void)syncRowsForSelecting
@@ -2416,7 +3113,6 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
 
 - (void)updateBatchBar
 {
-    self.batchBar.hidden = !self.selecting;
     if (self.selecting) {
         self.batchLabel.text = OPF(@"已选 %lu 个", (unsigned long)self.selection.count);
         BOOL has = self.selection.count > 0 && !self.busy;
@@ -2424,7 +3120,14 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
         self.batchDeleteButton.enabled = has;
         self.batchProcessButton.alpha = has ? 1.0 : 0.4;
         self.batchDeleteButton.alpha = has ? 1.0 : 0.4;
+    } else {
+        /* 退出多选的滑出动画期间也禁止误触 */
+        self.batchProcessButton.enabled = NO;
+        self.batchDeleteButton.enabled = NO;
+        self.batchProcessButton.alpha = 0.4;
+        self.batchDeleteButton.alpha = 0.4;
     }
+    self.batchBar.userInteractionEnabled = self.selecting;
     [self updateScrollInsets];
 }
 
@@ -2445,7 +3148,7 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
         if (![path.lastPathComponent containsString:@"_No_oreui"]) [todo addObject:path];
     }
     if (todo.count == 0) {
-        [self presentError:T(@"选中的都是处理过的产物，先选原始 IPA")];
+        [self presentError:T(@"选中的都是处理过的产物，先选原始 IPA") title:T(@"无法处理")];
         return;
     }
 
@@ -2454,11 +3157,17 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
 
     self.busy = YES;
     self.batchRunning = YES;
+    OPCancelReset();
+    self.cancelItem.enabled = YES;
+    self.batchIndex = 0;
+    self.batchTotal = todo.count;
     [self updateActionState];
     [self updateBatchBar];
     self.progress.hidden = NO;
     self.progress.progress = 0.0;
     [self appendLog:OPF(@"批量开始：%lu 个包", (unsigned long)todo.count)];
+    [self beginProgressTrackingWithContext:OPF(@"批量开始：%lu 个包", (unsigned long)todo.count)
+                              announcement:OPF(@"批量开始：%lu 个包", (unsigned long)todo.count)];
     OPDebugUI(@"批量处理开始：%lu 个，注入=%lu，包名=%@", (unsigned long)todo.count,
               (unsigned long)dylibs.count, bundleID ?: @"(原包名)");
 
@@ -2466,13 +3175,17 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSUInteger okCount = 0;
         NSMutableArray<NSArray *> *failures = [NSMutableArray array];
+        BOOL cancelled = NO;
         for (NSUInteger i = 0; i < todo.count; i++) {
+            if (OPCancelRequested()) { cancelled = YES; break; }
             NSString *path = todo[i];
             NSString *name = path.lastPathComponent;
             dispatch_async(dispatch_get_main_queue(), ^{
-                weakSelf.statusLabel.text = OPF(@"批量处理 %lu/%lu：%@",
-                                                (unsigned long)(i + 1), (unsigned long)todo.count, name);
-                weakSelf.progress.progress = (float)i / (float)todo.count;
+                weakSelf.batchIndex = i;
+                weakSelf.batchTotal = todo.count;
+                weakSelf.progressContextText = OPF(@"批量处理 %lu/%lu：%@",
+                                                   (unsigned long)(i + 1), (unsigned long)todo.count, name);
+                [weakSelf updateBusyStatusLabel];
                 [weakSelf appendLog:OPF(@"▶︎ %@", name)];
                 OPDebugUI(@"批量 %lu/%lu → %@", (unsigned long)(i + 1), (unsigned long)todo.count, name);
             });
@@ -2480,20 +3193,31 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
             eng.delegate = weakSelf;
             NSString *err = nil;
             NSString *out = [eng patchIPA:path dylibs:dylibs bundleID:bundleID error:&err];
+            if (eng.cancelled) { cancelled = YES; break; }
             if (out) okCount++;
             else [failures addObject:@[name, err ?: @"?"]];
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             weakSelf.batchRunning = NO;
             weakSelf.busy = NO;
-            weakSelf.progress.progress = 1.0;
-            weakSelf.statusLabel.text = OPF(@"批量完成：成功 %lu，失败 %lu",
-                                            (unsigned long)okCount, (unsigned long)failures.count);
+            [weakSelf stopProgressTracking];
             for (NSArray *f in failures) [weakSelf appendLog:OPF(@"✗ %@：%@", f[0], f[1])];
-            [weakSelf appendLog:T(@"处理完成 ✓")];
+            NSString *finalStatus = nil;
+            if (cancelled) {
+                finalStatus = T(@"已取消");
+                [weakSelf appendLog:T(@"已取消")];
+            } else {
+                weakSelf.progress.progress = 1.0;
+                weakSelf.progress.accessibilityValue = @"100%";
+                finalStatus = OPF(@"批量完成：成功 %lu，失败 %lu",
+                                  (unsigned long)okCount, (unsigned long)failures.count);
+                [weakSelf appendLog:T(@"处理完成 ✓")];
+            }
             [weakSelf toggleSelecting];
             [weakSelf rescan];
             [weakSelf updateActionState];
+            weakSelf.statusLabel.text = finalStatus;
+            [weakSelf announce:finalStatus];
         });
     });
 }
@@ -2547,9 +3271,18 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
 - (void)pickTapped
 {
     if (self.busy) return;
-    UIDocumentPickerViewController *picker =
-        [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[@"public.data"]
-                                                              inMode:UIDocumentPickerModeImport];
+    UIDocumentPickerViewController *picker = nil;
+    #if __IPHONE_OS_VERSION_MAX_ALLOWED >= 140000
+    if (@available(iOS 14.0, *)) {
+        picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeData]
+                                                                            asCopy:YES];
+    }
+    #endif
+    if (!picker) {
+        /* iOS 12 / 13 以及用旧 SDK 编译时的回退 */
+        picker = [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[@"public.data"]
+                                                                       inMode:UIDocumentPickerModeImport];
+    }
     picker.delegate = self;
     picker.allowsMultipleSelection = NO;
     [self presentViewController:picker animated:YES completion:nil];
@@ -2578,9 +3311,21 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
                 OPF(@"%@_%d.ipa", stem, n++)];
     }
 
+    /* “导入”模式下系统已把文件复制进 App 的临时目录；直接 move 成最终文件，
+       少一次 700 MB–2 GB 的复制，也省一半临时空间。跨卷时才退回 copy。 */
+    BOOL scoped = [url startAccessingSecurityScopedResource];
     NSError *e = nil;
-    if (![fm copyItemAtPath:url.path toPath:dest error:&e]) {
-        [self presentError:OPF(@"复制失败：%@", e.localizedDescription ?: @"未知错误")];
+    NSURL *destURL = [NSURL fileURLWithPath:dest];
+    BOOL ok = [fm moveItemAtURL:url toURL:destURL error:&e];
+    if (!ok) {
+        e = nil;
+        ok = [fm copyItemAtURL:url toURL:destURL error:&e];
+        if (ok) [fm removeItemAtURL:url error:NULL];
+    }
+    if (scoped) [url stopAccessingSecurityScopedResource];
+    if (!ok) {
+        [self presentError:OPF(@"复制失败：%@", e.localizedDescription ?: T(@"未知错误"))
+                      title:T(@"导入失败")];
         return;
     }
 
@@ -2601,14 +3346,17 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
     if (self.busy || self.selecting || self.selectedPath.length == 0) return;
     for (OPFileRow *r in self.rows) [r closeSwipeAnimated:NO];
     self.busy = YES;
+    OPCancelReset();
+    self.cancelItem.enabled = YES;
     self.progress.hidden = NO;
     self.progress.progress = 0.0;
     [self.logText setString:@""];
     self.logView.text = @"";
     [self updateActionState];
     if (!self.logExpanded) { self.logExpanded = YES; [self applyLogStateAnimated:YES]; }
-    [self appendLog:@"开始处理…"];
-    self.statusLabel.text = T(@"准备中…");
+    [self appendLog:T(@"开始处理…")];
+    [self beginProgressTrackingWithContext:OPF(@"正在处理：%@", self.selectedPath.lastPathComponent)
+                              announcement:T(@"开始处理…")];
     OPDebugUI(@"开始单文件处理 %@ · 模式=%ld · 包名=%@ · 注入 dylib=%lu",
               self.selectedPath.lastPathComponent, (long)self.modeControl.selectedSegmentIndex,
               self.customBundleID ?: @"(原包名)", (unsigned long)OPDylibPaths().count);
@@ -2632,16 +3380,21 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
         eng.delegate = self;
         NSString *err = nil;
         if (inject && dylibs.count == 0) {
-            [self appendLog:@"✗ App 内没有找到 dylib，无法注入"];
+            [self appendLog:T(@"✗ App 内没有找到 dylib，无法注入")];
         }
         NSString *out = [eng patchIPA:src dylibs:dylibs bundleID:bundleID error:&err];
+        BOOL cancelled = eng.cancelled;
         dispatch_async(dispatch_get_main_queue(), ^{
             self.busy = NO;
-            if (out) {
-                self.lastOutput = out;
+            [self stopProgressTracking];
+            if (cancelled) {
+                OPDebugUI(@"单文件处理已取消");
+                self.statusLabel.text = T(@"已取消");
+                [self appendLog:T(@"已取消")];
+            } else if (out) {
                 OPDebugUI(@"单文件完成 → %@", out.lastPathComponent);
                 self.statusLabel.text = OPF(@"完成：%@", out.lastPathComponent);
-                [self appendLog:@"处理完成 ✓"];
+                [self appendLog:T(@"处理完成 ✓")];
             } else {
                 OPDebugErr(@"单文件失败：%@", err ?: @"未知错误");
                 self.statusLabel.text = T(@"失败");
@@ -2650,11 +3403,14 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
             }
             [self updateActionState];
             [self rescanQuiet];
-            if (out) {
+            if (cancelled) {
+                self.statusLabel.text = T(@"已取消");
+            } else if (out) {
                 self.statusLabel.text = OPF(@"完成：%@", out.lastPathComponent);
             } else {
                 self.statusLabel.text = T(@"失败");
             }
+            if (cancelled || out) [self announce:self.statusLabel.text];
         });
     });
 }
@@ -2687,14 +3443,21 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
 
 - (void)presentError:(NSString *)msg
 {
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"处理失败"
+    [self presentError:msg title:T(@"处理失败")];
+}
+
+- (void)presentError:(NSString *)msg title:(NSString *)title
+{
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:title ?: T(@"处理失败")
                                                               message:msg
                                                        preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:T(@"分享日志")
-                                          style:UIAlertActionStyleDefault
-                                        handler:^(UIAlertAction *x) {
-        [self shareDebugLog];
-    }]];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:OPDebugPath()]) {
+        [a addAction:[UIAlertAction actionWithTitle:T(@"分享日志")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *x) {
+            [self shareDebugLog];
+        }]];
+    }
     [a addAction:[UIAlertAction actionWithTitle:T(@"好") style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:a animated:YES completion:nil];
 }
@@ -2714,7 +3477,8 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
                                         handler:^(UIAlertAction *x) {
         NSError *err = nil;
         if (![[NSFileManager defaultManager] removeItemAtPath:path error:&err]) {
-            [weakSelf presentError:OPF(T(@"清理失败：%@"), err.localizedDescription ?: T(@"未知错误"))];
+            [weakSelf presentError:OPF(T(@"清理失败：%@"), err.localizedDescription ?: T(@"未知错误"))
+                              title:T(@"清理失败")];
             return;
         }
         weakSelf.debugShareButton.hidden = YES;
@@ -2801,17 +3565,6 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
         vc.popoverPresentationController.sourceRect = self.debugShareButton.bounds;
     }
     [self presentViewController:vc animated:YES completion:nil];
-}
-
-- (UIView *)creditsSection:(NSString *)title body:(NSString *)body
-{
-    UILabel *head = OPLabel(title, OPFont(UIFontTextStyleCaption1, UIFontWeightSemibold),
-                            OPSecondaryLabelColor());
-    UILabel *text = OPLabel(body, OPFont(UIFontTextStyleFootnote, UIFontWeightRegular), OPLabelColor());
-    UIStackView *s = [[UIStackView alloc] initWithArrangedSubviews:@[head, text]];
-    s.axis = UILayoutConstraintAxisVertical;
-    s.spacing = 2.0;
-    return s;
 }
 
 - (UIView *)hairline
@@ -3097,6 +3850,15 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
 
     /* 先把当前布局刷掉，否则第一帧高度会直接跳过去 */
     [self.view layoutIfNeeded];
+    if (OPReduceMotionEnabled()) {
+        self.creditsLinksBox.hidden = !open;
+        self.creditsLinksBox.alpha = open ? 1.0 : 0.0;
+        self.creditsToggleRow.chevronLabel.transform =
+            open ? CGAffineTransformMakeRotation(M_PI_2) : CGAffineTransformIdentity;
+        self.creditsToggleRow.titleLabel.text = nextTitle;
+        [self.view layoutIfNeeded];
+        return;
+    }
     [UIView animateWithDuration:0.28
                           delay:0
                         options:(UIViewAnimationOptionCurveEaseInOut | UIViewAnimationOptionBeginFromCurrentState)
@@ -3209,13 +3971,27 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
 - (void)engineProgress:(float)progress status:(NSString *)status
 {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (self.batchRunning) return;
+        if (!self.busy) return;
         if (self.progress.hidden) {
             self.progress.hidden = NO;
             OPDebugUI(@"进度条由隐藏 → 显示（frame=%@）", NSStringFromCGRect(self.progress.frame));
         }
-        [self.progress setProgress:progress animated:NO];
-        self.statusLabel.text = status;
+        float overall = progress;
+        if (self.batchRunning) {
+            overall = self.batchTotal
+                ? ((float)self.batchIndex + progress) / (float)self.batchTotal
+                : progress;
+        }
+        if (overall < 0.0f) overall = 0.0f;
+        if (overall > 1.0f) overall = 1.0f;
+        [self.progress setProgress:overall animated:NO];
+        self.progress.accessibilityValue = [NSString stringWithFormat:@"%d%%",
+                                            (int)lroundf(overall * 100.0f)];
+        if (!self.cancelling) {
+            self.progressStepText = status;
+            [self updateBusyStatusLabel];
+            [self announceProgressIfNeeded:overall];
+        }
         int bucket = (int)(progress * 20.0f);      /* 每 5% 记一条，避免日志爆量 */
         if (bucket != self.lastProgressBucket) {
             self.lastProgressBucket = bucket;
@@ -3268,6 +4044,8 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
 
     [self.window makeKeyAndVisible];
 
+    /* 在用户能点「开始处理」之前清掉上次崩溃留下的 .partial，避免误删正在写的文件 */
+    OPCleanPartialOutputs();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         OPCleanInbox(600.0, self.activeImports);
@@ -3732,9 +4510,29 @@ static int runSnapshot(int argc, char *argv[])
 
     UIWindow *win = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, w, h)];
     win.rootViewController = nav;
+    if (getenv("OP_TEXT_SIZE")) {
+        NSString *size = [NSString stringWithUTF8String:getenv("OP_TEXT_SIZE")];
+        UIContentSizeCategory cat = nil;
+        if ([size isEqualToString:@"xl"]) cat = UIContentSizeCategoryExtraLarge;
+        else if ([size isEqualToString:@"xxl"]) cat = UIContentSizeCategoryExtraExtraLarge;
+        else if ([size isEqualToString:@"xxxl"]) cat = UIContentSizeCategoryExtraExtraExtraLarge;
+        else if ([size isEqualToString:@"accessibility-xl"]) cat = UIContentSizeCategoryAccessibilityExtraLarge;
+        else if ([size isEqualToString:@"accessibility-xxl"]) cat = UIContentSizeCategoryAccessibilityExtraExtraLarge;
+        else if ([size isEqualToString:@"accessibility-xxxl"]) cat = UIContentSizeCategoryAccessibilityExtraExtraExtraLarge;
+        UITraitCollection *tc =
+            [UITraitCollection traitCollectionWithPreferredContentSizeCategory:cat ?: size];
+        if (tc) [nav setOverrideTraitCollection:tc forChildViewController:vc];
+    }
     [win makeKeyAndVisible];
     [vc loadViewIfNeeded];
     [nav.view layoutIfNeeded];
+    if (getenv("OP_PICK")) {
+        [vc pickTapped];
+        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.8]];
+        UIViewController *presented = vc.presentedViewController;
+        printf("picker: %s\n",
+               presented ? NSStringFromClass(presented.class).UTF8String : "(none)");
+    }
     if (getenv("OP_CREDITS")) { [vc toggleCreditsLinks]; }
     if (getenv("OP_SWIPE") && vc.rows.count > 0) {
         [vc.rows[0] openSwipeForPreview];
@@ -3744,14 +4542,18 @@ static int runSnapshot(int argc, char *argv[])
         vc.progress.hidden = NO;
         vc.progress.progress = 0.0f;
         [vc updateActionState];
-        [vc appendLog:@"开始处理…"];
-        [vc engineProgress:0.45f status:@"重写打包 0 / 35668"];
-        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.3]];
+        [vc appendLog:T(@"开始处理…")];
+        NSString *name = vc.files.firstObject.lastPathComponent ?: @"Minecraft.ipa";
+        [vc beginProgressTrackingWithContext:OPF(@"正在处理：%@", name) announcement:nil];
+        vc.progressStartTime -= 12.0;   /* 预览：模拟已处理 12 秒 */
+        [vc engineProgress:0.45f status:OPF(@"重写打包 %zu / %zu", (size_t)0, (size_t)35668)];
+        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.35]];
+        [vc updateProgressTime];
     }
     if (getenv("OP_DEMOPROGRESS")) {
         vc.progress.hidden = NO;
         vc.progress.progress = 0.45f;
-        vc.statusLabel.text = @"分析 Mach-O…";
+        vc.statusLabel.text = T(@"分析 Mach-O…");
     }
     if (getenv("OP_SHARE")) {
         vc.statusLabel.text = @"完成：Minecraft_1.26.70_No_oreui.ipa";
@@ -3759,11 +4561,13 @@ static int runSnapshot(int argc, char *argv[])
     }
     if (getenv("OP_SELECT")) {
         [vc toggleSelecting];
-        for (NSUInteger i = 0; i < vc.files.count; i++) {
-            if (i % 2 == 0) [vc.selection addObject:vc.files[i]];
-        }
-        [vc syncRowsForSelecting];
-        [vc updateBatchBar];
+        if (vc.rows.count > 0) [vc rowTapped:vc.rows[0]];
+        if (vc.rows.count > 1) [vc rowTapped:vc.rows[1]];
+    }
+    if (getenv("OP_SELECT_EXIT")) {
+        [vc toggleSelecting];
+        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.6]];
+        [vc toggleSelecting];
     }
     [nav.view setNeedsLayout];
     [nav.view layoutIfNeeded];
@@ -3780,7 +4584,7 @@ static int runSnapshot(int argc, char *argv[])
         [vc presentRowMenuForPath:vc.files[0] row:vc.rows[0]];
         [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.7]];
     }
-    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.35]];
+    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.7]];
     [nav.view layoutIfNeeded];
 
     UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
@@ -3795,6 +4599,11 @@ static int runSnapshot(int argc, char *argv[])
     }];
     NSData *png = UIImagePNGRepresentation(img);
     if (!png) { fprintf(stderr, "render failed\n"); return 1; }
+    if (getenv("OP_SNAPSHOT_STDOUT")) {
+        /* 沙盒内无法写文件时，测试脚本可以通过 stdout 取回截图 */
+        printf("SNAPSHOT_BASE64:%s\n", [png base64EncodedStringWithOptions:0].UTF8String);
+        return 0;
+    }
     NSError *werr = nil;
     BOOL ok = [png writeToFile:out options:NSDataWritingAtomic error:&werr];
     NSLog(@"snapshot %@ bytes=%lu ok=%d err=%@", out, (unsigned long)png.length, (int)ok, werr);

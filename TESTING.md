@@ -540,3 +540,113 @@ boot: runloop ok
   `renumberSectionLabel:index:` 直接跳过带 tag 的标题，避免自动编号把数字再写回去。
 - iOS 12 取不到 SF Symbol，自动回退为原来的「N · 标题」文字，旧系统行为不变。
 - 版本号 1.9.3（build 57）；产物二进制中可查到五个 symbol 名称，iPad 实机界面显示为图标标题。
+
+## 37. 1.9.4：取消、空间检查、中断保护与无障碍
+
+- **处理中可取消**：忙时导航栏右侧只显示「取消」（iOS 12 同样为文字按钮），
+  `OPCancelRequested` 用 C11 原子变量通知后台引擎；引擎在解包前/后、定位后、注入后、
+  重写每 64 项、收尾后、校验后检查。取消时关闭写入、删除 `.partial` 和临时二进制，
+  单文件与批量都不弹「处理失败」，状态显示「已取消」。
+- **屏幕保持常亮**：忙时 `idleTimerDisabled = YES`，结束恢复；忙时禁用左上「文A」和 GitHub 按钮。
+- **磁盘空间检查**：找到主程序后按「源包 + 主程序解压大小 + 64 MB」检查可用空间，不足时明确提示所需/可用容量。
+- **半成品保护**：产物先写 `<name>.ipa.partial`，8 字节校验通过后再 rename；
+  启动时立即清理上次崩溃留下的 `.partial`（在用户能点开始前执行）。
+- **批量进度**：引擎进度按 `(batchIndex + fileProgress) / batchTotal` 映射，进度条不再每个文件从 0 重新走。
+- **文件选择器导入**：`UIDocumentPickerModeImport` 的临时文件改为 `moveItemAtURL`，跨卷时才退回 copy，少一次整包复制。
+- **错误弹窗标题**：`presentError:title:` 按场景使用「导入失败 / 删除失败 / 清理失败 / 无法处理 / 处理失败」，
+  标题和「分享日志」走本地化；没有调试日志文件时不显示分享按钮。
+- **无障碍**：投放区、设置行、链接行补标签和按钮 trait；文件行自定义操作增加「分享」；语言按钮补 VoiceOver 标签。
+- **模式记忆**：`OPLastMode` 之前只写不读，现在启动时恢复上次选的模式。
+
+验证（iPad 17.2 本机，clang 14.0.0）：
+
+| 项 | 结果 |
+|---|---|
+| 目标 | `LC_BUILD_VERSION minos 12.0.0`、sdk 16.4.0；`-Wunguarded-availability -fsyntax-only app/main.m` 无警告 |
+| 合成样本仅去 OreUI | 成功，输出 802 字节，无 `.partial` 残留 |
+| 合成样本 `--inject` | 成功，输出 29 427 字节，3 个 dylib 已加入 |
+| `selftest` | 通过 |
+| busy 态离屏渲染 | 右上角「取消」出现，左上语言/GitHub 已置灰；见 `preview/test194_busy_ipad.png` |
+| 未实测 | 700 MB–2 GB 真实包上的取消交互；iOS 12 真机（目前只验证了编译目标与 availability） |
+
+## 38. 1.9.4（续）：时间信息、无障碍、系统 API 与多选交互
+
+版本号 1.9.4（build 61）。这是 1.9.4 的第二批改动（4 / 5 / 6 三项）、多选入口修复和过渡动画。
+
+### 处理时间与当前步骤
+
+- 处理中状态区显示三行：当前文件（或批量第 N/M 个）、当前步骤、已用时间与预计剩余时间。
+  例：`正在处理：Minecraft_1.26.70.ipa` / `重写打包 0 / 35668` / `已用 00:12 · 预计剩余 00:16`。
+- 计时器 1 秒刷新，加入 `NSRunLoopCommonModes`，滚动列表时也不会停；进度 ≥5% 且已运行 ≥2 秒后才估算剩余时间，
+  按 0.7 / 0.3 平滑，上限 99 小时；进度 ≥99.5% 显示 00:00。
+- 取消后状态固定为「正在取消…」，不再被计时器和引擎回调覆盖。
+- 批量完成/取消的最终状态改到 `rescan` 和 `updateActionState` 之后写入，
+  修掉了批量完成/取消时最终状态会被「已选：…」覆盖的问题。
+
+### 动态字体与布局（iOS 12+）
+
+- 新增 `OPMultilineButton`：按可用宽度计算多行标题高度；启动/批量/更新面板/关于面板/左滑按钮都改用它，
+  避免大字号下标题换行后被按钮背景裁掉。
+- 所有自定义按钮标题改为 `numberOfLines = 0` + word wrapping + 动态字体；
+  固定高度改为最小高度；日志改用随动态字体缩放的等宽字体；更新面板高度随动态字体放大。
+- 投放区、设置行补上下约束，字号放大时高度会跟着长，不再溢出。
+- 达到辅助功能字号或 XXL / XXXL 时：
+  - iPad / 展开的折叠屏自动改为单列，避免两列过窄；
+  - 模式选择从 `UISegmentedControl` 换成两个可换行按钮（选中项实心、未选中描边）；
+  - 底部批量操作条改为竖排（计数在上、两个按钮在下）。
+- 修复：view 还没有加载完成时收到字号变化通知会访问尚未创建的按钮，触发
+  `attempt to insert nil object from objects[0]` 崩溃；现在只有控件已创建才更新样式。
+- 分区标题的 SF Symbol 图标随 headline 动态字号缩放（iOS 13+）。
+
+### VoiceOver 与减弱动态效果
+
+- 进度条补 `accessibilityLabel` 与 `accessibilityValue`（百分比）。
+- 开启 VoiceOver 时：开始/批量开始播报一次；整批进度跨过 25% / 50% / 75% 各播报一次；
+  成功、取消、批量结束播报最终状态；失败由系统错误弹窗朗读。
+- 开启「减弱动态效果」时：文件行侧滑不再做动画、日志展开不做动画、鸣谢链接展开/收起不做动画。
+
+### 系统 API 与清理
+
+- iOS 13+ 的语言按钮改用 SF Symbol `globe`；iOS 12 仍显示「文A」。
+- iOS 14+ 使用 `UIDocumentPickerViewController initForOpeningContentTypes:@[UTTypeData] asCopy:YES`；
+  iOS 12 / 13 回退旧 `initWithDocumentTypes:inMode:`。
+  `build.sh` 对 UniformTypeIdentifiers 使用 `-weak_framework`，并用
+  `__IPHONE_OS_VERSION_MAX_ALLOWED >= 140000` 保护旧 SDK 编译。
+- 移除未使用的 `selectImageItem`、`lastOutput`、`creditsSection` 和 `zipipa.c` 的 `w64`。
+- 引擎里没走 `T()` 的「这个包里找不到… / 这个 IPA 已经去过… / 产物校验失败… / 找不到 dylib…」改为走本地化。
+- 清理每种语言 34 条过时词条，补上 3 条缺失词条（`从「文件」选择`、`产物无法重新打开校验：%s`、
+  `樱花祭喵%@\n银果集团%@`）。现在每种语言 164 条，无未使用、无缺失中文词条、无格式占位符不一致。
+
+验证（iPadOS 17.2 本机，clang 14.0.0，SDK 16.5）：
+
+| 项 | 结果 |
+|---|---|
+| 编译 | 0 warning（`w64` 已移除）；`-Wunguarded-availability -fsyntax-only` 无警告 |
+| 目标 | `LC_BUILD_VERSION minos 12.0.0`、sdk 16.4.0；`LC_LOAD_WEAK_DYLIB UniformTypeIdentifiers` 已确认 |
+| 合成样本 | 仅去 OreUI 成功（802 字节），`--inject` 成功（29 427 字节），无 `.partial` |
+| selftest | 通过（右滑命中为 `OPMultilineButton` 子类） |
+| 文档选择器 | iPadOS 17.2 上调用 `pickTapped` 成功呈现 `UIDocumentPickerViewController` |
+| 词条审计 | 五种语言各 164 条；未使用 0、缺失中文词条 0、格式占位符不一致 0 |
+| 主界面渲染 | 320×568、393×852、568×320、780×1050（折叠屏展开）、810×1080，以及英文；均无崩溃 |
+| 大字号渲染 | 辅助功能 XL / XXL / XXXL 离屏渲染：单列、模式按钮、批量条均能显示；修复了 view 加载前字号变化导致的崩溃 |
+| 预览 | `preview/test194_busy_iphone_se.png`、`test194_busy_iphone15.png`、`test194_busy_duo_expanded.png`、`test194_busy_ipad.png`、`test194_busy_iphone_se_large_full.png`、`test194_busy_ipad_large_full.png`、`test194_select_large_iphone_se.png`、`test194_busy_ipad_en.png` 等 |
+| 未实测 | iOS 12 真机、最新 iOS 正式版真机、iPhone Duo 真机（仅用 780×1050 与 320×568 两种宽度模拟折叠/展开）、VoiceOver 开启时的实际播报节奏、700 MB–2 GB 真实包上的时间/取消交互 |
+
+### 多选模式入口修复（build 60）
+
+- 多选模式下隐藏主「开始处理」按钮和单文件状态行，只保留底部「处理选中 / 删除选中」；退出多选后恢复。
+- `toggleSelecting` 统一调用 `updateActionState`，进入/退出时按钮和状态即时刷新；`OP_SELECT` 预览钩子也走完整刷新。
+- 截图验证：
+  - `preview/test194_select_ipad_fix.png`：多选时主按钮和状态行隐藏，底部「处理选中」可用；
+  - `preview/test194_idle_ipad.png`：普通状态，主按钮和「已选：…」正常显示；
+  - `preview/test194_select_ipad_large.png`、`test194_select_large_iphone_se.png`：大字号多选，底部条竖排，主按钮不显示。
+- `selftest` 通过；编译无新增警告。
+
+### 多选过渡动画（build 61）
+
+- 进入多选：底部操作条从下方滑入并淡入（0.18s）；主「开始处理」按钮和单文件状态先淡出，再收起布局（0.18s + 0.16s）。
+- 退出多选：底部操作条滑出并淡出；主按钮和状态行淡入并展开（0.24s）；退出动画期间底部按钮禁用，防止误触。
+- 文件选择：勾选标记做交叉淡化并轻微弹动；普通单选和批量多选都走同一动画。
+- 开启「减弱动态效果」时跳过上述动画，直接切换状态。
+- 验证：`OP_SELECT`（执行进入多选、点选两行并等待动画）和 `OP_SELECT_EXIT`（进入后退出）的最终状态截图均正确；无崩溃。截图仍为 `preview/test194_select_ipad_fix.png`、`test194_select_ipad_large.png`、`test194_select_iphone_se.png`、`test194_select_large_iphone_se.png`。
+- 说明：截图验证的是动画结束后的最终状态；实际动效节奏需要在真机上确认。
