@@ -212,7 +212,9 @@ static int entry_data_offset(zip_reader *zr, zip_entry *e, uint64_t *out, uint16
     return 0;
 }
 
-int zip_extract(zip_reader *zr, size_t idx, const char *outpath, char *err, size_t errlen)
+int zip_extract_ex(zip_reader *zr, size_t idx, const char *outpath,
+                   zip_progress_fn progress, void *progress_ctx,
+                   char *err, size_t errlen)
 {
     if (idx >= zr->n) { seterr(err, errlen, "entry index out of range"); return -1; }
     zip_entry *e = &zr->ents[idx];
@@ -235,6 +237,7 @@ int zip_extract(zip_reader *zr, size_t idx, const char *outpath, char *err, size
             if (got != want) break;
             if (fwrite(buf, 1, got, out) != got) break;
             left -= got;
+            if (progress) progress(progress_ctx, e->csize - left, e->csize);
         }
         rc = left == 0 ? 0 : -1;
         free(buf);
@@ -254,6 +257,7 @@ int zip_extract(zip_reader *zr, size_t idx, const char *outpath, char *err, size
             size_t got = fread(ibuf, 1, want, zr->f);
             if (got == 0) { rc = -1; break; }
             left -= got;
+            if (progress) progress(progress_ctx, e->csize - left, e->csize);
             zs.next_in = ibuf;
             zs.avail_in = (uInt)got;
             do {
@@ -277,9 +281,16 @@ int zip_extract(zip_reader *zr, size_t idx, const char *outpath, char *err, size
         return -1;
     }
 
+    if (rc == 0 && progress && e->csize > 0)
+        progress(progress_ctx, e->csize, e->csize);
     fclose(out);
     if (rc != 0) { seterr(err, errlen, "extract failed"); remove(outpath); return -1; }
     return 0;
+}
+
+int zip_extract(zip_reader *zr, size_t idx, const char *outpath, char *err, size_t errlen)
+{
+    return zip_extract_ex(zr, idx, outpath, NULL, NULL, err, errlen);
 }
 
 int zip_peek(zip_reader *zr, size_t idx, uint64_t off, void *buf, size_t len, char *err, size_t errlen)
@@ -374,6 +385,13 @@ void zw_abort(zip_writer *zw)
     if (zw->f) fclose(zw->f);
     free(zw->cd);
     memset(zw, 0, sizeof(*zw));
+}
+
+void zw_set_progress(zip_writer *zw, zip_progress_fn progress, void *ctx)
+{
+    if (!zw) return;
+    zw->progress = progress;
+    zw->progress_ctx = ctx;
 }
 
 /* extra bytes without the zip64 (0x0001) field */
@@ -515,6 +533,9 @@ int zw_replace_entry(zip_writer *zw, zip_reader *zr, size_t idx, const char *src
 
     FILE *src = fopen(srcpath, "rb");
     if (!src) { free(lname); free(lextra); seterr(err, errlen, "cannot open patched binary"); return -1; }
+    uint64_t srcTotal = 0;
+    struct stat st;
+    if (fstat(fileno(src), &st) == 0 && st.st_size > 0) srcTotal = (uint64_t)st.st_size;
 
     uint64_t lho = zw->pos;
     uint64_t header_pos = zw->pos;
@@ -555,6 +576,7 @@ int zw_replace_entry(zip_writer *zw, zip_reader *zr, size_t idx, const char *src
         if (got == 0) break;
         crc = crc32(crc, ibuf, (uInt)got);
         usize += got;
+        if (zw->progress && srcTotal) zw->progress(zw->progress_ctx, usize, srcTotal);
         zs.next_in = ibuf;
         zs.avail_in = (uInt)got;
         while (zs.avail_in > 0) {
@@ -581,6 +603,8 @@ int zw_replace_entry(zip_writer *zw, zip_reader *zr, size_t idx, const char *src
     free(ibuf);
     free(obuf);
     fclose(src);
+    if (rc == 0 && zw->progress && srcTotal)
+        zw->progress(zw->progress_ctx, srcTotal, srcTotal);
 
     if (rc != 0) { free(lname); free(lextra); seterr(err, errlen, "compress failed"); return -1; }
     if (usize >= 0xFFFFFFFFULL) { free(lname); free(lextra); seterr(err, errlen, "binary too large"); return -1; }

@@ -589,12 +589,35 @@ static const NSInteger OPInjectModeIndex = 1;
 @property (nonatomic, copy) NSString *workBinary;
 @property (nonatomic, copy) NSString *workPlist;
 @property (nonatomic, assign) BOOL cancelled;
+@property (nonatomic, assign) float zipProgressStart;
+@property (nonatomic, assign) float zipProgressEnd;
+@property (nonatomic, assign) float zipProgressLast;
+@property (nonatomic, copy) NSString *zipProgressStatus;
 - (NSString *)patchIPA:(NSString *)srcPath dylibs:(NSArray<NSString *> *)dylibPaths
                 bundleID:(NSString *)newBundleID error:(NSString **)errorOut;
 - (NSDictionary *)inspectIPA:(NSString *)srcPath error:(NSString **)errorOut;
+- (void)zipProgress:(uint64_t)done total:(uint64_t)total;
 @end
 
+static void OPZipProgressCallback(void *ctx, uint64_t done, uint64_t total)
+{
+    OPEngine *eng = (__bridge OPEngine *)ctx;
+    [eng zipProgress:done total:total];
+}
+
 @implementation OPEngine
+
+- (void)zipProgress:(uint64_t)done total:(uint64_t)total
+{
+    if (total == 0) return;
+    double frac = (double)done / (double)total;
+    if (frac < 0.0) frac = 0.0;
+    if (frac > 1.0) frac = 1.0;
+    float p = self.zipProgressStart + (self.zipProgressEnd - self.zipProgressStart) * (float)frac;
+    if (p <= self.zipProgressLast) return;
+    self.zipProgressLast = p;
+    [self progress:p status:self.zipProgressStatus];
+}
 
 - (void)logLine:(NSString *)line
 {
@@ -777,7 +800,7 @@ static const NSInteger OPInjectModeIndex = 1;
     [self logLine:OPF(@"版本：%@ (%@)", version ?: @"?", build ?: @"?")];
     if ([self abortIfCancelledWithReader:&zr writer:&zw writerOpen:NO
                               tempOutput:nil errorOut:errorOut]) return nil;
-    [self progress:0.08f status:T(@"解开主程序…")];
+    [self progress:0.03f status:T(@"解开主程序…")];
 
     /* 2. extract the big binary to a temp file */
     self.workBinary = [NSTemporaryDirectory() stringByAppendingPathComponent:@"op_binary.bin"];
@@ -786,15 +809,23 @@ static const NSInteger OPInjectModeIndex = 1;
     OPDebugEng(@"主程序 entry=%@ csize=%.1f MB usize=%.1f MB method=%u",
                binEntryName, zr.ents[binIdx].csize / 1048576.0,
                zr.ents[binIdx].usize / 1048576.0, zr.ents[binIdx].method);
-    if (zip_extract(&zr, (size_t)binIdx, self.workBinary.fileSystemRepresentation, err, sizeof(err)) != 0) {
+    self.zipProgressStart = 0.03f;
+    self.zipProgressEnd = 0.19f;
+    self.zipProgressLast = -1.0f;
+    self.zipProgressStatus = T(@"解开主程序…");
+    if (zip_extract_ex(&zr, (size_t)binIdx, self.workBinary.fileSystemRepresentation,
+                       OPZipProgressCallback, (__bridge void *)self, err, sizeof(err)) != 0) {
+        self.zipProgressStatus = nil;
         zip_close(&zr);
         return [self fail:OPF(@"解开主程序失败：%s", err) error:errorOut];
     }
+    self.zipProgressStatus = nil;
+    [self progress:0.19f status:T(@"解开主程序…")];
     if ([self abortIfCancelledWithReader:&zr writer:&zw writerOpen:NO
                               tempOutput:nil errorOut:errorOut]) return nil;
 
     /* 3. locate + patch */
-    [self progress:0.25f status:T(@"分析 Mach-O…")];
+    [self progress:0.20f status:T(@"分析 Mach-O…")];
     mo_t mo;
     int mfd = -1;
     mo_cand cand;
@@ -839,7 +870,7 @@ static const NSInteger OPInjectModeIndex = 1;
     BOOL injecting = (dylibPaths.count > 0);
     NSMutableArray<NSString *> *linkNames = [NSMutableArray array];
     if (injecting) {
-        [self progress:0.42f status:T(@"注入 dylib…")];
+        [self progress:0.21f status:T(@"注入 dylib…")];
         char derr[512] = {0};
         long freeSpace = inject_free_header_space(self.workBinary.fileSystemRepresentation, derr, sizeof(derr));
         [self logLine:OPF(@"头部空闲空间：%ld 字节", freeSpace)];
@@ -864,7 +895,7 @@ static const NSInteger OPInjectModeIndex = 1;
 
     if ([self abortIfCancelledWithReader:&zr writer:&zw writerOpen:NO
                               tempOutput:nil errorOut:errorOut]) return nil;
-    [self progress:0.45f status:T(@"重写打包…")];
+    [self progress:0.22f status:T(@"重写打包…")];
 
     /* 4. output name */
     NSString *stem = [srcPath.lastPathComponent stringByDeletingPathExtension];
@@ -892,6 +923,14 @@ static const NSInteger OPInjectModeIndex = 1;
 
     /* 5. rewrite every entry, replacing the binary */
     size_t total = zr.n;
+    const float rewriteStart = 0.22f;
+    const float rewriteEnd = 0.90f;
+    /* The main binary is compressed from scratch, while all other entries are
+       copied in their existing compressed form. Measured on real IPAs, the
+       binary compression is ~84% of this rewrite phase. */
+    const float binaryEnd = rewriteStart + (rewriteEnd - rewriteStart) * 0.84f;
+    const size_t afterTotal = total > (size_t)binIdx + 1
+        ? total - (size_t)binIdx - 1 : 0;
     for (size_t i = 0; i < total; i++) {
         if (i % 64 == 0 &&
             [self abortIfCancelledWithReader:&zr writer:&zw writerOpen:writerOpen
@@ -908,7 +947,15 @@ static const NSInteger OPInjectModeIndex = 1;
         NSString *patchPlistPath = replacedPlists[[NSString stringWithUTF8String:zr.ents[i].name]];
         int rc;
         if (i == (size_t)binIdx) {
+            self.zipProgressStart = rewriteStart;
+            self.zipProgressEnd = binaryEnd;
+            self.zipProgressLast = -1.0f;
+            self.zipProgressStatus = T(@"重写打包…");
+            zw_set_progress(&zw, OPZipProgressCallback, (__bridge void *)self);
             rc = zw_replace_entry(&zw, &zr, i, self.workBinary.fileSystemRepresentation, err, sizeof(err));
+            zw_set_progress(&zw, NULL, NULL);
+            self.zipProgressStatus = nil;
+            if (rc == 0) [self progress:binaryEnd status:T(@"重写打包…")];
         } else if (patchPlistPath) {
             rc = zw_replace_entry(&zw, &zr, i, patchPlistPath.fileSystemRepresentation, err, sizeof(err));
         } else {
@@ -921,12 +968,15 @@ static const NSInteger OPInjectModeIndex = 1;
             [[NSFileManager defaultManager] removeItemAtPath:tmpOutPath error:NULL];
             return [self fail:OPF(@"写入第 %zu 项失败：%s", i, err) error:errorOut];
         }
-        if (i % 256 == 0) {
-            float p = 0.45f + 0.45f * ((float)i / (float)(total ? total : 1));
+        if (i > (size_t)binIdx && afterTotal && i % 256 == 0) {
+            size_t afterDone = i - (size_t)binIdx;
+            float p = binaryEnd + (rewriteEnd - binaryEnd) *
+                ((float)afterDone / (float)afterTotal);
             [self progress:p status:OPF(@"重写打包 %zu / %zu", i, total)];
         }
     }
 
+    [self progress:0.90f status:T(@"重写打包…")];
     if ([self abortIfCancelledWithReader:&zr writer:&zw writerOpen:writerOpen
                               tempOutput:tmpOutPath errorOut:errorOut]) return nil;
     for (NSString *p in dylibPaths) {
@@ -3705,7 +3755,8 @@ didFinishDownloadingToURL:(NSURL *)location
         NSTimeInterval eta = elapsed * (1.0 - p) / p;
         if (eta < 0) eta = 0;
         if (eta > 99.0 * 3600.0) eta = 99.0 * 3600.0;
-        if (self.smoothedETA <= 0) self.smoothedETA = eta;
+        /* 变快时立即采用更小的估计，变慢时再平滑，避免剩余时间“不肯下降”。 */
+        if (self.smoothedETA <= 0 || eta < self.smoothedETA) self.smoothedETA = eta;
         else self.smoothedETA = self.smoothedETA * 0.7 + eta * 0.3;
         remaining = OPDurationString(self.smoothedETA, YES);
         if (p >= 0.995f) remaining = OPDurationString(0, YES);

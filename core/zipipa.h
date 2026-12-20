@@ -31,7 +31,11 @@ typedef struct {
     uint8_t *cd;
     size_t   cd_len, cd_cap;
     int      failed;
+    void (*progress)(void *ctx, uint64_t done, uint64_t total);
+    void *progress_ctx;
 } zip_writer;
+
+typedef void (*zip_progress_fn)(void *ctx, uint64_t done, uint64_t total);
 
 int  zip_open(zip_reader *zr, const char *path, char *err, size_t errlen);
 void zip_close(zip_reader *zr);
@@ -40,6 +44,9 @@ long zip_find_suffix(zip_reader *zr, const char *suffix);
 
 /* Extract one entry to a file (inflate or copy). */
 int  zip_extract(zip_reader *zr, size_t idx, const char *outpath, char *err, size_t errlen);
+int  zip_extract_ex(zip_reader *zr, size_t idx, const char *outpath,
+                    zip_progress_fn progress, void *progress_ctx,
+                    char *err, size_t errlen);
 
 /* Read `len` bytes of the uncompressed entry starting at `off` (for verification). */
 int  zip_peek(zip_reader *zr, size_t idx, uint64_t off, void *buf, size_t len,
@@ -55,5 +62,6 @@ int  zw_add_file(zip_writer *zw, const char *zipname, const char *srcpath, unsig
                  char *err, size_t errlen);
 int  zw_finish(zip_writer *zw, char *err, size_t errlen);
 void zw_abort(zip_writer *zw);
+void zw_set_progress(zip_writer *zw, zip_progress_fn progress, void *ctx);
 
 #endif
