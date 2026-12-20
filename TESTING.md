@@ -2,6 +2,88 @@
 
 环境：iPad · iPadOS 17.2 · roothide（越狱）· clang 14.0.0 · iPhoneOS16.5 SDK · 全流程在 iPad 本机完成。
 
+## 1.9.5 测试版（build 66，未发布）
+
+### 新增功能
+
+- **检测能否处理**：处理页增加「检测能否处理」按钮，走 `OPEngine inspectIPA`，只开 ZIP、解出主程序、
+  运行 `mo_locate`，不写补丁、不生成产物；结果弹窗显示应用版本、包名、定位方式、偏移、得分和特征。
+- **应用内下载更新**：更新面板的「更新」改为 `NSURLSessionDownloadTask` 应用内下载，带进度和取消；
+  下载完成后校验 ZIP、`Info.plist` 和版本号，保存在 `Documents/Updates/`（不会混进 IPA 列表）。
+- **TrollStore 自动安装 / 签名软件打开**：
+  - 通过 `_TrollStore` / `_TrollStoreLite` 标记与 `com.apple.developer.team-identifier = TROLLTROLL`
+    检测当前 App 是否由 TrollStore 安装；更新面板会显示检测结果。
+  - 巨魔安装：下载校验后调用 `apple-magnifier://install?url=<下载好的 IPA 文件 URL>`，
+    把本地文件交给 TrollStore 安装。
+  - 非巨魔安装：下载完成后自动弹出 `UIActivityViewController`，选择 ESign / Feather / AltStore
+    等签名软件重签安装。
+- **更新包自动清理**：下载校验后在 IPA 旁写 `<name>.version`；新版本首次启动时，如果标记版本
+  <= 当前 App 版本，自动删除 `Documents/Updates/` 中的更新包和标记。还没安装的新版本
+  （标记版本 > 当前版本）会保留，方便稍后安装。
+
+### 更新检查 / 下载修复（build 64）
+
+- **GitHub 响应解析加固**：`tag_name`、`body`、`assets` 以及每个 asset 的字段全部做类型检查；
+  缺少或异常字段时直接忽略，不再在启动时因异常响应崩溃。优先选择文件名包含远端版本号的 IPA；
+  拒绝非 `http/https` 的下载地址。同样的解析脆弱点在 1.9.4 也存在，已发布包无法回改，1.9.5 build 64 起修复。
+- **无 IPA 附件时不再误提示**：没有可下载 IPA 时，更新面板不再显示“下载完成后会交给巨魔/签名软件”的提示。
+- **防止重复点击更新面板**：增加关闭保护，避免快速连点「更新 / 忽略」导致重复下载或重复回调。
+- **下载文件名安全化**：远端 tag 含 `/`、`:` 等字符时，回退文件名会先清洗，避免在 `Updates/` 下生成子目录或异常路径。
+- **清理遗留标记**：重新下载覆盖旧文件、校验失败、下载失败时同步清理旧 `.version` 标记；校验临时文件失败时也会删除临时文件。
+- **取消竞态**：下载完成与用户点取消同时发生时，取消路径不会留下已经移动完成的更新包；已完成的回调不会被取消事件重复触发。
+
+### 检测结果面板与进度条（build 65）
+
+- **检测结果不再用系统 Alert**：改成与「关于」面板一致的表单——标题、版本副标题、状态、分段信息、
+  特征列表、底部操作按钮，内容可滚动，长特征不再把弹窗撑成窄窄一大条。
+- **进度条复位**：检测完成、失败或取消后隐藏并清零进度条；点「关闭」回到主界面不会残留一条“检测完成”进度条。
+  点「开始处理」会从结果面板直接进入处理流程。
+- **间距统一**：标题/副标题、滚动内容、按钮沿用「关于」面板的 12pt 主间距与 6/16pt 分段间距；
+  48pt 按钮最小高度，主按钮/次按钮同为 12pt 间距。
+- 新增词条：`检测结果`、`检测信息`、`特征`、`关闭`。
+
+### 进度条动画（build 66）
+
+- 主界面 `engineProgress`、批量完成和更新下载面板不再把 `progress` 直接赋值或用
+  `setProgress:animated:NO` 跳步，改为 `setProgress:animated:YES`，检测、处理、批量、下载都使用系统进度动画。
+- 初始化/检测结束后仍立即清零或隐藏，避免动画残留到下一次操作。
+- 静态截图无法反映动画中间帧，动画节奏需要在设备上确认。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| 编译 | 0 warning；新增链接 `-framework Security`（只用 `SecTaskCopyValueForEntitlement` 读自身签名权限） |
+| 检测 CLI | `inspect test/Minecraft_1.21.0_test.ipa` → `patched=0 method=LC_FUNCTION_STARTS-structural offset=0x00001000 score=143 version=1.21.0 (211000001) bundle=com.mojang.minecraftpe` |
+| 检测 UI | `OP_SELECT_FILE` + `OP_DETECT` 离屏渲染 `preview/detect_progress_hidden.png`：检测后主界面进度条已隐藏；`detectdemo` 渲染 `preview/detect_sheet_about_style.png`、`..._phone.png`、`..._patched.png`：关于风格面板、按钮可见、内容可滚动 |
+| 下载与校验 | `downloadtest file://…/update.ipa 1.9.5` → 下载 2 489 125 字节，`verified=1`（ZIP/Info.plist/版本号通过） |
+| 更新检查解析 | `updateparsetest`：正常 payload 选中 `OreUI-Patcher-1.9.5.ipa`；`tag_name` 类型错误、`assets` 非数组返回失败；`javascript:` 地址被拒绝且不崩溃；真实 GitHub API `updatecheck` 返回 `current=1.9.5 latest=v1.9.4 newer=0 download=…1.9.4.ipa` |
+| 非巨魔分支 | 临时测试 App（假开发者签名 `ABCDE12345…`，无 TrollStore 标记）运行 `updateflowtest` → `presented=UIActivityViewController trollstore=0`；写入 `update.ipa.version=1.9.5`，下次启动自动删除该更新包 |
+| 巨魔检测 | 临时测试 App 用 `TROLLTROLL` 权限签名后 `trollstorecheck` → `installedThroughTrollStore=1` |
+| 巨魔安装链接 | `tsurltest` → `apple-magnifier://install?url=file:///var/containers/Bundle/Application/.../update.ipa` |
+| 更新面板 | `updatedemo` 渲染 `preview/update195_hint.png`（巨魔）和 `preview/update195_nonts_hint.png`（非巨魔）：提示文案正确 |
+| 更新包清理 | 在测试 App 的 `Documents/Updates` 放入 `old.ipa`(标记 1.9.5)、`new.ipa`(1.9.6)、无标记包和孤立标记；启动后 `old.ipa` 和孤立标记被删，1.9.6 与无标记包保留；写入 1.9.5 标记的更新包下一次启动后被删 |
+| 进度条动画 | 代码检查确认主进度、批量完成、更新下载均使用 `setProgress:animated:YES`；初始化/结束重置逻辑未变 |
+| 词条 | 5 种语言各 196 条；未使用 0、缺失中文词条 0、格式占位符不一致 0 |
+
+### 真机更新验证（iPhone 7 · iOS 15.8.8 · TrollStore 2.1.1）
+
+- 用 1.9.5 测试版 build 62 的更新流程代码，临时把版本号改为 1.9.3 后安装为测试 App；
+  App 检测到 GitHub v1.9.4 是新版，走「应用内下载 → 校验 → `apple-magnifier://install?url=<本地 IPA>`」，
+  由 TrollStore 正常更新到 1.9.4 (61)。
+- 测试时临时把 TrollStore 的 Install Confirmation 设为 Never 以便无人值守，完成后已恢复默认的 Always；
+  临时测试 IPA、测试 App 和日志之外的测试产物均已清理。
+- 因为这次更新的目标 1.9.4 本身还没有自动清理代码，所以 1.9.3 → 1.9.4 这次下载的更新包不会自己消失；
+  从包含清理代码的版本开始（1.9.5 起），后续更新会在新版本首次启动时自动删除更新包。
+- build 64 的解析、文件名、取消/清理修复在 iPad 上重新跑过 CLI 和非巨魔测试 App 验证；真机核心更新链路
+  是在 build 62 的 1.9.3 测试包上验证的。
+
+未实测：iOS 12 真机、最新 iOS 正式版真机、物理未越狱设备；非巨魔分支是用假开发者签名
+（`ABCDE12345` team id、无 TrollStore 标记）的测试 App 模拟验证的，实际会呈现系统分享面板。
+另：GitHub 最新发布仍是 v1.9.4，本测试包是 1.9.5，所以直接安装后不会自动弹更新；
+要验证完整的「发现新版 → 应用内下载」链路，需要等发布一个比当前安装版本更高的版本（例如 1.9.6），
+或用前面提到的 1.9.3 测试版 + GitHub v1.9.4 的方式。
+
 ## 1. 编译
 
 ```

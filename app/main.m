@@ -5,6 +5,7 @@
 #import <UIKit/UIKit.h>
 #import <ImageIO/ImageIO.h>
 #import <Foundation/Foundation.h>
+#import <CoreFoundation/CoreFoundation.h>
 #if __IPHONE_OS_VERSION_MAX_ALLOWED >= 140000
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #endif
@@ -19,6 +20,13 @@
 #include "macho.h"
 #include "inject.h"
 #include "zipipa.h"
+
+/* SecTask is the public Security.framework API used to read our own entitlements.
+   The SDK in this environment does not ship SecTask.h, so declare the two symbols
+   we need explicitly. */
+typedef const struct __SecTask *OPSecTaskRef;
+extern OPSecTaskRef SecTaskCreateFromSelf(CFAllocatorRef allocator);
+extern CFTypeRef SecTaskCopyValueForEntitlement(OPSecTaskRef task, CFStringRef entitlement, CFErrorRef *error);
 
 static const uint8_t kPatchBytes[8] = {0x00, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6};
 
@@ -463,6 +471,91 @@ static NSString *OPHumanSize(unsigned long long bytes)
     return [f stringFromByteCount:(long long)bytes];
 }
 
+/* 判断当前 App 是否是通过 TrollStore 安装的。
+   依据：TrollStore 会在 App 的 bundle 容器目录旁放 _TrollStore / _TrollStoreLite 标记；
+   同时 TrollStore 重签会把 team-identifier 设成 TROLLTROLL。两者任一命中即可。 */
+static BOOL OPInstalledThroughTrollStore(void)
+{
+    static int cached = -1;
+    if (cached != -1) return cached == 1;
+    BOOL installed = NO;
+
+    NSString *parent = [[[NSBundle mainBundle] bundlePath] stringByDeletingLastPathComponent];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if ([fm fileExistsAtPath:[parent stringByAppendingPathComponent:@"_TrollStore"]] ||
+        [fm fileExistsAtPath:[parent stringByAppendingPathComponent:@"_TrollStoreLite"]]) {
+        installed = YES;
+    }
+
+    if (!installed) {
+        OPSecTaskRef task = SecTaskCreateFromSelf(NULL);
+        if (task) {
+            CFTypeRef team = SecTaskCopyValueForEntitlement(task, CFSTR("com.apple.developer.team-identifier"), NULL);
+            if (team && CFGetTypeID(team) == CFStringGetTypeID() &&
+                [(__bridge NSString *)team isEqualToString:@"TROLLTROLL"]) {
+                installed = YES;
+            }
+            if (team) CFRelease(team);
+            CFRelease((CFTypeRef)task);
+        }
+    }
+    cached = installed ? 1 : 0;
+    return installed;
+}
+
+/* 下载更新包后做基本校验：是 IPA、包含 Info.plist、版本与远端 tag 一致。 */
+static NSString *OPValidateUpdateIPA(NSString *path, NSString *expectedVersion)
+{
+    char err[512] = {0};
+    zip_reader zr;
+    memset(&zr, 0, sizeof(zr));
+    if (zip_open(&zr, path.fileSystemRepresentation, err, sizeof(err)) != 0) {
+        return OPF(@"不是有效的 IPA/ZIP：%s", err);
+    }
+    long plistIdx = -1;
+    for (size_t i = 0; i < zr.n; i++) {
+        const char *n = zr.ents[i].name;
+        size_t l = strlen(n);
+        if (l > 15 && strncmp(n, "Payload/", 8) == 0 && strcmp(n + l - 15, ".app/Info.plist") == 0) {
+            plistIdx = (long)i;
+            break;
+        }
+    }
+    if (plistIdx < 0) {
+        zip_close(&zr);
+        return T(@"这个包里找不到 Payload/*.app/Info.plist");
+    }
+    NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:@"op_update_info.plist"];
+    [[NSFileManager defaultManager] removeItemAtPath:tmp error:NULL];
+    if (zip_extract(&zr, (size_t)plistIdx, tmp.fileSystemRepresentation, err, sizeof(err)) != 0) {
+        zip_close(&zr);
+        [[NSFileManager defaultManager] removeItemAtPath:tmp error:NULL];
+        return OPF(@"读取 Info.plist 失败：%s", err);
+    }
+    zip_close(&zr);
+    NSData *d = [NSData dataWithContentsOfFile:tmp];
+    [[NSFileManager defaultManager] removeItemAtPath:tmp error:NULL];
+    NSDictionary *info = nil;
+    if (d) {
+        info = [NSPropertyListSerialization propertyListWithData:d options:0 format:NULL error:NULL];
+    }
+    if (![info isKindOfClass:[NSDictionary class]]) return T(@"读取 Info.plist 失败");
+    NSString *ver = info[@"CFBundleShortVersionString"];
+    NSString *want = expectedVersion ?: @"";
+    if ([want hasPrefix:@"v"] || [want hasPrefix:@"V"]) want = [want substringFromIndex:1];
+    if (want.length && (![ver isKindOfClass:[NSString class]] || ![ver isEqualToString:want])) {
+        return OPF(@"更新包版本不对：%@（需要 %@）", ver ?: @"?", want);
+    }
+    return nil;
+}
+
+static NSURL *OPTrollStoreInstallURL(NSString *locator)
+{
+    NSURLComponents *comp = [NSURLComponents componentsWithString:@"apple-magnifier://install"];
+    comp.queryItems = @[[NSURLQueryItem queryItemWithName:@"url" value:locator]];
+    return comp.URL;
+}
+
 /* The three dylibs shipped inside the app bundle (Dylibs/). */
 static NSArray<NSString *> *OPDylibPaths(void)
 {
@@ -498,6 +591,7 @@ static const NSInteger OPInjectModeIndex = 1;
 @property (nonatomic, assign) BOOL cancelled;
 - (NSString *)patchIPA:(NSString *)srcPath dylibs:(NSArray<NSString *> *)dylibPaths
                 bundleID:(NSString *)newBundleID error:(NSString **)errorOut;
+- (NSDictionary *)inspectIPA:(NSString *)srcPath error:(NSString **)errorOut;
 @end
 
 @implementation OPEngine
@@ -911,6 +1005,146 @@ static const NSInteger OPInjectModeIndex = 1;
     [self logLine:OPF(@"产物：%@", outPath.lastPathComponent)];
     [self progress:1.0f status:T(@"完成")];
     return outPath;
+}
+
+/* 只检测：解出主程序并定位 getTechStackForScreen，不写补丁、不生成产物。 */
+- (NSDictionary *)inspectIPA:(NSString *)srcPath error:(NSString **)errorOut
+{
+    char err[512] = {0};
+    zip_reader zr;
+    memset(&zr, 0, sizeof(zr));
+    self.cancelled = NO;
+    self.workBinary = nil;
+    self.workPlist = nil;
+
+    [self progress:0.05f status:T(@"打开 IPA…")];
+    if (zip_open(&zr, srcPath.fileSystemRepresentation, err, sizeof(err)) != 0) {
+        [self fail:OPF(@"不是有效的 IPA/ZIP：%s", err) error:errorOut];
+        return nil;
+    }
+
+    long plistIdx = -1;
+    for (size_t i = 0; i < zr.n; i++) {
+        const char *n = zr.ents[i].name;
+        size_t l = strlen(n);
+        if (l > 15 && strncmp(n, "Payload/", 8) == 0 && strcmp(n + l - 15, ".app/Info.plist") == 0) {
+            plistIdx = (long)i;
+            break;
+        }
+    }
+    if (plistIdx < 0) {
+        zip_close(&zr);
+        [self fail:T(@"这个包里找不到 Payload/*.app/Info.plist") error:errorOut];
+        return nil;
+    }
+
+    NSString *appDir = [NSString stringWithUTF8String:zr.ents[plistIdx].name];
+    appDir = [appDir stringByDeletingLastPathComponent];
+
+    self.workPlist = [NSTemporaryDirectory() stringByAppendingPathComponent:@"op_inspect.plist"];
+    [[NSFileManager defaultManager] removeItemAtPath:self.workPlist error:NULL];
+    if (zip_extract(&zr, (size_t)plistIdx, self.workPlist.fileSystemRepresentation, err, sizeof(err)) != 0) {
+        zip_close(&zr);
+        [self fail:OPF(@"读取 Info.plist 失败：%s", err) error:errorOut];
+        return nil;
+    }
+
+    NSDictionary *info = nil;
+    NSData *plistData = [NSData dataWithContentsOfFile:self.workPlist];
+    if (plistData) {
+        info = [NSPropertyListSerialization propertyListWithData:plistData
+                                                         options:0
+                                                          format:NULL
+                                                           error:NULL];
+    }
+    if (![info isKindOfClass:[NSDictionary class]]) {
+        zip_close(&zr);
+        [self fail:T(@"读取 Info.plist 失败") error:errorOut];
+        return nil;
+    }
+    NSString *exeName = info[@"CFBundleExecutable"];
+    NSString *version = info[@"CFBundleShortVersionString"];
+    NSString *build   = info[@"CFBundleVersion"];
+    NSString *bundleId = info[@"CFBundleIdentifier"];
+    if (![exeName isKindOfClass:[NSString class]] || exeName.length == 0) exeName = @"minecraftpe";
+
+    NSString *binEntryName = [appDir stringByAppendingPathComponent:exeName];
+    long binIdx = zip_find(&zr, binEntryName.UTF8String);
+    if (binIdx < 0) {
+        binIdx = zip_find_suffix(&zr, [OPF(@"/%@", exeName) UTF8String]);
+    }
+    if (binIdx < 0) {
+        zip_close(&zr);
+        [self fail:OPF(@"找不到可执行文件 %@", exeName) error:errorOut];
+        return nil;
+    }
+
+    unsigned long long binUsize = zr.ents[binIdx].usize;
+    NSDictionary *srcAttrs = [[NSFileManager defaultManager] attributesOfItemAtPath:srcPath error:NULL];
+    unsigned long long srcSize = [srcAttrs[NSFileSize] unsignedLongLongValue];
+    unsigned long long needBytes = srcSize + binUsize + 64ULL * 1024ULL * 1024ULL;
+    unsigned long long freeBytes = OPFreeDiskBytes();
+    if (freeBytes < needBytes) {
+        zip_close(&zr);
+        [self fail:OPF(@"磁盘空间不足：至少需要 %.1f GB，当前可用 %.1f GB",
+                       needBytes / 1073741824.0, freeBytes / 1073741824.0)
+           error:errorOut];
+        return nil;
+    }
+
+    if ([self abortIfCancelledWithReader:&zr writer:NULL writerOpen:NO tempOutput:nil errorOut:errorOut]) {
+        return nil;
+    }
+
+    [self progress:0.20f status:T(@"解开主程序…")];
+    self.workBinary = [NSTemporaryDirectory() stringByAppendingPathComponent:@"op_inspect.bin"];
+    [[NSFileManager defaultManager] removeItemAtPath:self.workBinary error:NULL];
+    if (zip_extract(&zr, (size_t)binIdx, self.workBinary.fileSystemRepresentation, err, sizeof(err)) != 0) {
+        zip_close(&zr);
+        [self fail:OPF(@"解开主程序失败：%s", err) error:errorOut];
+        return nil;
+    }
+    if ([self abortIfCancelledWithReader:&zr writer:NULL writerOpen:NO tempOutput:nil errorOut:errorOut]) {
+        return nil;
+    }
+
+    [self progress:0.60f status:T(@"分析 Mach-O…")];
+    mo_t mo;
+    int mfd = -1;
+    mo_cand cand;
+    memset(&cand, 0, sizeof(cand));
+    if (mo_open(&mo, self.workBinary.fileSystemRepresentation, &mfd, err, sizeof(err)) != 0) {
+        zip_close(&zr);
+        [self fail:OPF(@"Mach-O 解析失败：%s", err) error:errorOut];
+        return nil;
+    }
+
+    int locateRC = mo_locate(&mo, &cand, err, sizeof(err));
+    mo_close(&mo, mfd);
+    zip_close(&zr);
+    if (locateRC != 0) {
+        [self fail:OPF(@"找不到 getTechStackForScreen：%s", err) error:errorOut];
+        return nil;
+    }
+
+    [self progress:0.95f status:T(@"检测完成")];
+    NSDictionary *result = @{
+        @"patched": @(cand.patched != 0),
+        @"method": [NSString stringWithUTF8String:cand.method],
+        @"offset": @(cand.off),
+        @"score": @(cand.score),
+        @"why": [NSString stringWithUTF8String:cand.why],
+        @"exe": exeName ?: @"?",
+        @"version": version ?: @"?",
+        @"build": build ?: @"?",
+        @"bundleId": bundleId ?: @"?",
+        @"binSize": @(binUsize),
+    };
+    [[NSFileManager defaultManager] removeItemAtPath:self.workBinary error:NULL];
+    [[NSFileManager defaultManager] removeItemAtPath:self.workPlist error:NULL];
+    self.workBinary = nil;
+    self.workPlist = nil;
+    return result;
 }
 
 @end
@@ -1524,7 +1758,7 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
         OPLabel(T(@"把你砸壳的 Minecraft IPA 打上「去掉 Ore UI」补丁，再重新打包。"),
                 OPFont(UIFontTextStyleSubheadline, UIFontWeightRegular), OPLabelColor()),
         [self sectionTitle:T(@"说明")],
-        [self bullet:T(@"• 全程在本机完成，不联网、不上传")],
+        [self bullet:T(@"• 处理全程在本机完成，不联网、不上传；只有检查更新/下载更新时会访问 GitHub")],
         [self bullet:T(@"• 修改游戏二进制可能违反使用条款，仅供学习研究")],
         [self sectionTitle:T(@"安装")],
         [self bullet:T(@"• 不需要越狱：在未越狱的 iPhone / iPad 上用你自己的证书重签后即可安装")],
@@ -1600,6 +1834,7 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
 @property (nonatomic, strong) UIProgressView *progress;
 @property (nonatomic, strong) UITextView *logView;
 @property (nonatomic, strong) UIButton *startButton;
+@property (nonatomic, strong) UIButton *detectButton;
 @property (nonatomic, strong) OPDropZone *dropZone;
 @property (nonatomic, strong) OPSettingRow *bundleIDRow;
 @property (nonatomic, strong) UISegmentedControl *modeControl;
@@ -1658,6 +1893,7 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
 @property (nonatomic, strong) UILabel *debugHeadLabel;
 @property (nonatomic, strong) UILabel *creditsHeadLabel;
 @property (nonatomic, strong) UILabel *resourceHeadLabel;
+- (void)downloadedUpdate:(NSString *)path error:(NSError *)error version:(NSString *)version;
 @property (nonatomic, strong) UIView *debugCard;
 @property (nonatomic, strong) UIView *creditsCard;
 @property (nonatomic, strong) UIView *resourceCard;
@@ -1760,6 +1996,106 @@ static BOOL OPVersionIsNewer(NSString *remote, NSString *local)
     return NO;
 }
 
+/* Keep generated fallback filenames inside Documents/Updates even if a remote
+   tag (used only when the asset name is unusable) contains path separators. */
+static NSString *OPSafeFilenameComponent(NSString *input)
+{
+    if (![input isKindOfClass:[NSString class]] || input.length == 0) return @"update";
+    NSMutableCharacterSet *allowed = [[NSCharacterSet alphanumericCharacterSet] mutableCopy];
+    [allowed addCharactersInString:@".-_"];
+    NSString *out = [[input componentsSeparatedByCharactersInSet:[allowed invertedSet]]
+                     componentsJoinedByString:@"_"];
+    while ([out hasPrefix:@"."]) out = [out substringFromIndex:1];
+    if (out.length == 0) out = @"update";
+    if (out.length > 64) out = [out substringToIndex:64];
+    return out;
+}
+
+/* Parse the GitHub /releases/latest payload defensively. A malformed or
+   rate-limited response must never crash an update check on app launch. */
+static BOOL OPParseLatestRelease(NSDictionary *json,
+                                 NSString **tagOut,
+                                 NSString **bodyOut,
+                                 NSString **downloadOut)
+{
+    if (![json isKindOfClass:[NSDictionary class]]) return NO;
+    id tagObject = json[@"tag_name"];
+    if (![tagObject isKindOfClass:[NSString class]] || [(NSString *)tagObject length] == 0) return NO;
+    NSString *tag = tagObject;
+    NSString *body = [json[@"body"] isKindOfClass:[NSString class]] ? json[@"body"] : @"";
+    NSString *shown = [tag hasPrefix:@"v"] || [tag hasPrefix:@"V"] ? [tag substringFromIndex:1] : tag;
+
+    NSString *download = nil;
+    NSString *firstName = nil;
+    id assetsObject = json[@"assets"];
+    if ([assetsObject isKindOfClass:[NSArray class]]) {
+        for (id object in (NSArray *)assetsObject) {
+            if (![object isKindOfClass:[NSDictionary class]]) continue;
+            NSDictionary *asset = object;
+            id nameObject = asset[@"name"];
+            id urlObject = asset[@"browser_download_url"];
+            if (![nameObject isKindOfClass:[NSString class]] ||
+                ![urlObject isKindOfClass:[NSString class]]) continue;
+            NSString *name = nameObject;
+            if (![name.lowercaseString hasSuffix:@".ipa"]) continue;
+            NSString *url = urlObject;
+            NSURL *parsed = [NSURL URLWithString:url];
+            NSString *scheme = parsed.scheme.lowercaseString;
+            if (!parsed || parsed.host.length == 0 ||
+                (![scheme isEqualToString:@"https"] && ![scheme isEqualToString:@"http"])) continue;
+            if (firstName.length == 0) firstName = url;
+            if (shown.length && [name rangeOfString:shown options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                download = url;
+                break;
+            }
+        }
+    }
+    if (download.length == 0) download = firstName;
+    if (tagOut) *tagOut = tag;
+    if (bodyOut) *bodyOut = body;
+    if (downloadOut) *downloadOut = download;
+    return YES;
+}
+
+/* Downloaded updates live in Documents/Updates while they wait to be installed.
+   A sidecar records the version they install; once the app has actually been
+   updated to that version (or newer), the first launch removes the installer. */
+static void OPCleanupInstalledUpdates(void)
+{
+    NSString *dir = [OPDocumentsPath() stringByAppendingPathComponent:@"Updates"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:dir error:NULL];
+    if (names.count == 0) return;
+
+    NSString *current = [[[NSBundle mainBundle] infoDictionary] objectForKey:@"CFBundleShortVersionString"] ?: @"0";
+    for (NSString *name in names) {
+        if (![name.pathExtension.lowercaseString isEqualToString:@"ipa"]) continue;
+        NSString *path = [dir stringByAppendingPathComponent:name];
+        NSString *marker = [path stringByAppendingString:@".version"];
+        NSString *ver = [NSString stringWithContentsOfFile:marker
+                                                 encoding:NSUTF8StringEncoding
+                                                    error:NULL];
+        ver = [ver stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (ver.length == 0) continue;   /* unknown/legacy download: leave it alone */
+        if (!OPVersionIsNewer(ver, current)) {
+            [fm removeItemAtPath:path error:NULL];
+            [fm removeItemAtPath:marker error:NULL];
+            OPDebugUI(@"已清理更新包 %@（%@ → 当前 %@）", name, ver, current);
+        }
+    }
+
+    /* Drop markers whose IPA is already gone (for example after an interrupted cleanup). */
+    for (NSString *name in names) {
+        if (![name.pathExtension.lowercaseString isEqualToString:@"version"]) continue;
+        NSString *marker = [dir stringByAppendingPathComponent:name];
+        NSString *ipa = [marker stringByDeletingPathExtension];
+        if (![fm fileExistsAtPath:ipa]) [fm removeItemAtPath:marker error:NULL];
+    }
+    if ([fm contentsOfDirectoryAtPath:dir error:NULL].count == 0) {
+        [fm removeItemAtPath:dir error:NULL];
+    }
+}
+
 static NSString *OPPlainReleaseNotes(NSString *markdown)
 {
     if (!markdown.length) return @"";
@@ -1784,6 +2120,7 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
 @interface OPUpdateSheet : UIViewController
 @property (nonatomic, copy) NSString *versionText;
 @property (nonatomic, copy) NSString *notes;
+@property (nonatomic, copy) NSString *installHint;
 @property (nonatomic, copy) void (^onUpdate)(void);
 @property (nonatomic, copy) void (^onSkip)(void);
 @end
@@ -1792,6 +2129,7 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
 {
     UIScrollView *_scroll;
     UITextView *_text;
+    BOOL _closed;
 }
 
 - (void)viewDidLoad
@@ -1814,6 +2152,11 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
     _text.font = OPFont(UIFontTextStyleSubheadline, UIFontWeightRegular);
     _text.adjustsFontForContentSizeCategory = YES;
     _text.text = self.notes.length ? self.notes : T(@"这个版本没有写更新日志。");
+
+    UILabel *hint = OPLabel(self.installHint ?: @"", OPFont(UIFontTextStyleFootnote, UIFontWeightRegular),
+                            OPSecondaryLabelColor());
+    hint.numberOfLines = 0;
+    hint.hidden = (self.installHint.length == 0);
 
     UIButton *update = [[OPMultilineButton alloc] initWithFrame:CGRectZero];
     [update setTitle:T(@"更新") forState:UIControlStateNormal];
@@ -1849,7 +2192,7 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
     later.translatesAutoresizingMaskIntoConstraints = NO;
     [later.heightAnchor constraintGreaterThanOrEqualToConstant:44.0].active = YES;
 
-    UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:@[title, _text, update, skip, later]];
+    UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:@[title, _text, hint, update, skip, later]];
     box.axis = UILayoutConstraintAxisVertical;
     box.spacing = 12.0;
     box.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1870,7 +2213,7 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
 {
     [super viewWillLayoutSubviews];
     BOOL wide = self.view.bounds.size.width > 560.0;
-    CGFloat sheetHeight = 520.0;
+    CGFloat sheetHeight = 580.0;
     if (@available(iOS 11.0, *)) {
         sheetHeight = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleBody]
                        scaledValueForValue:sheetHeight];
@@ -1889,7 +2232,368 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
 
 - (void)finish:(void (^)(void))then
 {
+    if (_closed) return;
+    _closed = YES;
     [self dismissViewControllerAnimated:YES completion:^{ if (then) then(); }];
+}
+@end
+
+/* ------------------------------------------------------------------ */
+/* 检测结果面板：比系统 Alert 更适合展示长特征和操作按钮                 */
+/* ------------------------------------------------------------------ */
+
+@interface OPDetectSheet : UIViewController
+@property (nonatomic, copy) NSDictionary *result;
+@property (nonatomic, assign) BOOL patched;
+@property (nonatomic, copy) void (^onProcess)(void);
+@end
+
+@implementation OPDetectSheet
+{
+    BOOL _closed;
+}
+
+- (UIView *)sectionTitle:(NSString *)text
+{
+    return OPLabel(text, OPFont(UIFontTextStyleFootnote, UIFontWeightSemibold), OPSecondaryLabelColor());
+}
+
+- (UIView *)bullet:(NSString *)text
+{
+    return OPLabel(text, OPFont(UIFontTextStyleSubheadline, UIFontWeightRegular), OPLabelColor());
+}
+
+- (UIButton *)buttonWithTitle:(NSString *)title primary:(BOOL)primary action:(SEL)action
+{
+    UIButton *b = [[OPMultilineButton alloc] initWithFrame:CGRectZero];
+    [b setTitle:title forState:UIControlStateNormal];
+    if (primary) {
+        [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        b.backgroundColor = OPAccentColor();
+        b.titleLabel.font = OPFont(UIFontTextStyleHeadline, UIFontWeightSemibold);
+    } else {
+        [b setTitleColor:OPAccentColor() forState:UIControlStateNormal];
+        b.backgroundColor = [UIColor clearColor];
+        b.layer.borderWidth = 1.0;
+        b.layer.borderColor = OPAccentColor().CGColor;
+        b.titleLabel.font = OPFont(UIFontTextStyleSubheadline, UIFontWeightSemibold);
+    }
+    OPConfigureButtonTitle(b);
+    b.layer.cornerRadius = 12.0;
+    b.clipsToBounds = YES;
+    [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    b.translatesAutoresizingMaskIntoConstraints = NO;
+    b.contentEdgeInsets = UIEdgeInsetsMake(12, 16, 12, 16);
+    [b.heightAnchor constraintGreaterThanOrEqualToConstant:48.0].active = YES;
+    return b;
+}
+
+- (void)viewDidLoad
+{
+    [super viewDidLoad];
+    self.view.backgroundColor = OPCardBG();
+
+    NSString *version = self.result[@"version"] ?: @"?";
+    NSString *build = self.result[@"build"] ?: @"?";
+    NSString *bundleId = self.result[@"bundleId"] ?: @"?";
+    NSString *method = self.result[@"method"] ?: @"?";
+    NSString *why = self.result[@"why"] ?: @"?";
+    unsigned long long offset = [self.result[@"offset"] unsignedLongLongValue];
+    int score = [self.result[@"score"] intValue];
+
+    UILabel *title = OPLabel(T(@"检测结果"), OPFont(UIFontTextStyleTitle2, UIFontWeightBold), OPLabelColor());
+    UILabel *sub = OPLabel([NSString stringWithFormat:@"%@ %@ (%@)", T(@"版本"), version, build],
+                           OPFont(UIFontTextStyleFootnote, UIFontWeightRegular), OPSecondaryLabelColor());
+
+    UILabel *status = OPLabel(self.patched ? T(@"已经处理过") : T(@"可以处理"),
+                              OPFont(UIFontTextStyleSubheadline, UIFontWeightSemibold),
+                              self.patched ? OPSecondaryLabelColor() : OPLabelColor());
+    NSMutableArray<UIView *> *items = [NSMutableArray arrayWithObject:status];
+    UILabel *message = nil;
+    if (self.patched) {
+        message = OPLabel(T(@"这个 IPA 已经去过 OreUI 了，无需重复处理"),
+                          OPFont(UIFontTextStyleSubheadline, UIFontWeightRegular), OPLabelColor());
+        [items addObject:message];
+    }
+
+    [items addObject:[self sectionTitle:T(@"检测信息")]];
+    [items addObject:[self bullet:[NSString stringWithFormat:@"• %@", OPF(@"应用：%@", bundleId)]]];
+    [items addObject:[self bullet:[NSString stringWithFormat:@"• %@", OPF(@"定位方式：%s", method.UTF8String)]]];
+    UIView *lastInfo = [self bullet:[NSString stringWithFormat:@"• %@",
+                                     OPF(@"函数偏移：0x%08llX  score=%d", offset, score)]];
+    [items addObject:lastInfo];
+    [items addObject:[self sectionTitle:T(@"特征")]];
+    [items addObject:[self bullet:[NSString stringWithFormat:@"• %@", why]]];
+
+    UIStackView *content = [[UIStackView alloc] initWithArrangedSubviews:items];
+    content.axis = UILayoutConstraintAxisVertical;
+    content.spacing = 10.0;
+    [content setCustomSpacing:6.0 afterView:(message ?: status)];
+    [content setCustomSpacing:16.0 afterView:lastInfo];
+    content.translatesAutoresizingMaskIntoConstraints = NO;
+
+    UIScrollView *scroll = [[UIScrollView alloc] init];
+    scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    scroll.alwaysBounceVertical = YES;
+    [scroll addSubview:content];
+    [NSLayoutConstraint activateConstraints:@[
+        [content.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor],
+        [content.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor],
+        [content.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor],
+        [content.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor],
+        [content.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor],
+    ]];
+
+    NSMutableArray<UIView *> *boxItems = [NSMutableArray arrayWithObjects:title, sub, scroll, nil];
+    if (!self.patched) {
+        [boxItems addObject:[self buttonWithTitle:T(@"开始处理")
+                                         primary:YES
+                                          action:@selector(processTapped)]];
+    }
+    [boxItems addObject:[self buttonWithTitle:T(@"关闭")
+                                     primary:self.patched
+                                      action:@selector(closeTapped)]];
+    UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:boxItems];
+    box.axis = UILayoutConstraintAxisVertical;
+    box.spacing = 12.0;
+    box.translatesAutoresizingMaskIntoConstraints = NO;
+    [box setCustomSpacing:2.0 afterView:title];
+    [box setCustomSpacing:14.0 afterView:sub];
+    [self.view addSubview:box];
+
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [box.topAnchor constraintEqualToAnchor:safe.topAnchor constant:20],
+        [box.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20],
+        [box.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20],
+        [box.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-16],
+        [scroll.heightAnchor constraintGreaterThanOrEqualToConstant:120],
+    ]];
+}
+
+- (void)processTapped
+{
+    if (_closed) return;
+    _closed = YES;
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (self.onProcess) self.onProcess();
+    }];
+}
+
+- (void)closeTapped
+{
+    if (_closed) return;
+    _closed = YES;
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+@end
+
+/* ------------------------------------------------------------------ */
+/* 更新包下载面板（应用内下载，带进度和取消）                           */
+/* ------------------------------------------------------------------ */
+
+@interface OPDownloadSheet : UIViewController <NSURLSessionDownloadDelegate>
+@property (nonatomic, copy) NSString *urlString;
+@property (nonatomic, copy) NSString *fileName;
+@property (nonatomic, copy) NSString *destinationPath;
+@property (nonatomic, copy) void (^onFinished)(NSString *path, NSError *error);
+@property (nonatomic, copy) void (^onCancel)(void);
+@end
+
+@implementation OPDownloadSheet
+{
+    UIProgressView *_progress;
+    UILabel *_status;
+    UIButton *_cancelButton;
+    NSURLSession *_session;
+    NSURLSessionDownloadTask *_task;
+    NSString *_savedPath;
+    NSError *_saveError;
+    BOOL _started;
+    BOOL _finished;
+}
+
+- (void)dealloc
+{
+    [_task cancel];
+    [_session invalidateAndCancel];
+}
+
+- (void)viewDidLoad
+{
+    [super viewDidLoad];
+    self.view.backgroundColor = OPGroupedBG();
+
+    UILabel *title = OPLabel(T(@"正在下载更新"),
+                             OPFont(UIFontTextStyleTitle2, UIFontWeightBold), OPLabelColor());
+    UILabel *file = OPLabel(self.fileName ?: @"",
+                            OPFont(UIFontTextStyleFootnote, UIFontWeightRegular), OPSecondaryLabelColor());
+    file.lineBreakMode = NSLineBreakByTruncatingMiddle;
+
+    _progress = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
+    _progress.translatesAutoresizingMaskIntoConstraints = NO;
+    _progress.progress = 0.0;
+    _progress.progressTintColor = OPAccentColor();
+    _progress.trackTintColor = [UIColor colorWithWhite:0.90f alpha:1.0f];
+    _progress.layer.cornerRadius = 3.0;
+    _progress.clipsToBounds = YES;
+    _progress.isAccessibilityElement = YES;
+    _progress.accessibilityLabel = T(@"下载进度");
+    _progress.accessibilityValue = @"0%";
+    [_progress.heightAnchor constraintEqualToConstant:6.0].active = YES;
+
+    _status = OPLabel(T(@"正在下载更新…"),
+                      OPFont(UIFontTextStyleSubheadline, UIFontWeightRegular), OPSecondaryLabelColor());
+    _status.numberOfLines = 0;
+
+    _cancelButton = [[OPMultilineButton alloc] initWithFrame:CGRectZero];
+    [_cancelButton setTitle:T(@"取消") forState:UIControlStateNormal];
+    [_cancelButton setTitleColor:OPAccentColor() forState:UIControlStateNormal];
+    _cancelButton.titleLabel.font = OPFont(UIFontTextStyleSubheadline, UIFontWeightSemibold);
+    OPConfigureButtonTitle(_cancelButton);
+    _cancelButton.layer.cornerRadius = 12.0;
+    _cancelButton.layer.borderWidth = 1.0;
+    _cancelButton.layer.borderColor = OPAccentColor().CGColor;
+    [_cancelButton addTarget:self action:@selector(cancelTapped) forControlEvents:UIControlEventTouchUpInside];
+    _cancelButton.translatesAutoresizingMaskIntoConstraints = NO;
+    _cancelButton.contentEdgeInsets = UIEdgeInsetsMake(12, 16, 12, 16);
+    [_cancelButton.heightAnchor constraintGreaterThanOrEqualToConstant:50.0].active = YES;
+
+    UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:
+                        @[title, file, _progress, _status, _cancelButton]];
+    box.axis = UILayoutConstraintAxisVertical;
+    box.spacing = 12.0;
+    box.translatesAutoresizingMaskIntoConstraints = NO;
+    [box setCustomSpacing:10.0 afterView:file];
+    [box setCustomSpacing:16.0 afterView:_status];
+    [self.view addSubview:box];
+
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [box.topAnchor constraintEqualToAnchor:safe.topAnchor constant:24],
+        [box.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20],
+        [box.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20],
+        [box.bottomAnchor constraintLessThanOrEqualToAnchor:safe.bottomAnchor constant:-16],
+    ]];
+}
+
+- (void)viewWillLayoutSubviews
+{
+    [super viewWillLayoutSubviews];
+    BOOL wide = self.view.bounds.size.width > 560.0;
+    self.preferredContentSize = CGSizeMake(wide ? 420.0 : self.view.bounds.size.width,
+                                           wide ? 300.0 : self.view.bounds.size.height);
+}
+
+- (void)viewDidAppear:(BOOL)animated
+{
+    [super viewDidAppear:animated];
+    if (_started) return;
+    _started = YES;
+    [self startDownload];
+}
+
+- (void)startDownload
+{
+    NSURL *url = [NSURL URLWithString:self.urlString ?: @""];
+    if (!url || url.scheme.length == 0) {
+        NSError *e = [NSError errorWithDomain:@"OreUIUpdate" code:1
+                                     userInfo:@{NSLocalizedDescriptionKey: T(@"下载地址无效")}];
+        [self finishWithPath:nil error:e];
+        return;
+    }
+    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration defaultSessionConfiguration];
+    cfg.timeoutIntervalForRequest = 30.0;
+    cfg.timeoutIntervalForResource = 180.0;
+    cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+    cfg.URLCache = nil;
+    _session = [NSURLSession sessionWithConfiguration:cfg delegate:self delegateQueue:[NSOperationQueue mainQueue]];
+    _task = [_session downloadTaskWithURL:url];
+    [_task resume];
+}
+
+- (void)URLSession:(NSURLSession *)session
+      downloadTask:(NSURLSessionDownloadTask *)downloadTask
+      didWriteData:(int64_t)bytesWritten
+ totalBytesWritten:(int64_t)totalBytesWritten
+totalBytesExpectedToWrite:(int64_t)totalBytesExpectedToWrite
+{
+    if (_finished) return;
+    if (totalBytesExpectedToWrite <= 0) return;
+    double p = (double)totalBytesWritten / (double)totalBytesExpectedToWrite;
+    if (p < 0.0) p = 0.0;
+    if (p > 1.0) p = 1.0;
+    [_progress setProgress:(float)p animated:YES];
+    int pct = (int)(p * 100.0);
+    _status.text = OPF(@"下载中… %d%%", pct);
+    _progress.accessibilityValue = [NSString stringWithFormat:@"%d%%", pct];
+}
+
+- (void)URLSession:(NSURLSession *)session
+      downloadTask:(NSURLSessionDownloadTask *)downloadTask
+didFinishDownloadingToURL:(NSURL *)location
+{
+    if (_finished) return;
+    NSString *dest = self.destinationPath;
+    if (dest.length == 0) {
+        _saveError = [NSError errorWithDomain:@"OreUIUpdate" code:2
+                                    userInfo:@{NSLocalizedDescriptionKey: T(@"无法保存更新包")}];
+        return;
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *dir = [dest stringByDeletingLastPathComponent];
+    [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
+    [fm removeItemAtPath:dest error:NULL];
+    [fm removeItemAtPath:[dest stringByAppendingString:@".version"] error:NULL];
+    NSError *moveError = nil;
+    if ([fm moveItemAtURL:location toURL:[NSURL fileURLWithPath:dest] error:&moveError]) {
+        _savedPath = dest;
+    } else {
+        _saveError = moveError ?: [NSError errorWithDomain:@"OreUIUpdate" code:3
+                                                 userInfo:@{NSLocalizedDescriptionKey: T(@"无法保存更新包")}];
+    }
+}
+
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error
+{
+    if (_finished) return;
+    NSError *finalError = error ?: _saveError;
+    NSString *path = _savedPath;
+    if (!finalError && path.length == 0) {
+        finalError = [NSError errorWithDomain:@"OreUIUpdate" code:4
+                                    userInfo:@{NSLocalizedDescriptionKey: T(@"下载失败")}];
+    }
+    [self finishWithPath:path error:finalError];
+}
+
+- (void)finishWithPath:(NSString *)path error:(NSError *)error
+{
+    if (_finished) return;
+    _finished = YES;
+    [_session finishTasksAndInvalidate];
+    _session = nil;
+    _task = nil;
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (self.onFinished) self.onFinished(path, error);
+    }];
+}
+
+- (void)cancelTapped
+{
+    if (_finished) return;
+    _finished = YES;
+    [_task cancel];
+    [_session invalidateAndCancel];
+    _task = nil;
+    _session = nil;
+    if (_savedPath.length > 0) {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        [fm removeItemAtPath:_savedPath error:NULL];
+        [fm removeItemAtPath:[_savedPath stringByAppendingString:@".version"] error:NULL];
+    }
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (self.onCancel) self.onCancel();
+    }];
 }
 @end
 
@@ -2000,6 +2704,7 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
                                                object:nil];
     [self updateRightBarItems];
     [self rescan];
+    OPCleanupInstalledUpdates();
     if (!self.suppressUpdateCheck) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ [self checkForUpdates]; });
@@ -2137,7 +2842,7 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
 
 - (UIView *)buildHeader
 {
-    UILabel *sub = OPLabel(@"把你自己砸壳的 Minecraft IPA 处理成旧版 JSON UI 的版本。全程离线，在本机完成。",
+    UILabel *sub = OPLabel(@"把你自己砸壳的 Minecraft IPA 处理成旧版 JSON UI 的版本。处理在本机完成，只有检查更新/下载更新时会联网。",
                            OPFont(UIFontTextStyleSubheadline, UIFontWeightRegular), OPSecondaryLabelColor());
     UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:@[sub]];
     box.axis = UILayoutConstraintAxisVertical;
@@ -2227,6 +2932,7 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
                forControlEvents:UIControlEventTouchUpInside];
 
     self.startButton = [self filledButton:@"开始处理" action:@selector(startTapped)];
+    self.detectButton = [self borderedButton:@"检测能否处理" action:@selector(detectTapped)];
 
     self.progress = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
     self.progress.translatesAutoresizingMaskIntoConstraints = NO;
@@ -2269,7 +2975,7 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
 
     UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:
                         @[head, self.modeContainer, self.modeHint, self.bundleIDRow,
-                          self.startButton, self.progress, self.statusLabel,
+                          self.startButton, self.detectButton, self.progress, self.statusLabel,
                           self.logHeader, self.logView]];
     box.axis = UILayoutConstraintAxisVertical;
     box.spacing = 12.0;
@@ -2277,7 +2983,8 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
     [box setCustomSpacing:8.0 afterView:self.modeContainer];
     [box setCustomSpacing:18.0 afterView:self.modeHint];   /* 用留白分组，不再用细线 */
     [box setCustomSpacing:14.0 afterView:self.bundleIDRow];
-    [box setCustomSpacing:16.0 afterView:self.startButton];
+    [box setCustomSpacing:8.0 afterView:self.startButton];
+    [box setCustomSpacing:16.0 afterView:self.detectButton];
     [box setCustomSpacing:8.0 afterView:self.progress];
     [box setCustomSpacing:18.0 afterView:self.statusLabel];
     [box setCustomSpacing:8.0 afterView:self.logHeader];
@@ -2773,6 +3480,8 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
     }
     self.startButton.enabled = has;
     self.startButton.alpha = has ? 1.0 : 0.4;
+    self.detectButton.enabled = has;
+    self.detectButton.alpha = has ? 1.0 : 0.4;
 
     BOOL idle = !self.busy;
     /* 处理可能要几分钟：保持屏幕常亮，避免自动锁屏把 App 送进后台 */
@@ -2809,10 +3518,13 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
 
     if (!animated || reduce) {
         [self.startButton.layer removeAllAnimations];
+        [self.detectButton.layer removeAllAnimations];
         [self.statusLabel.layer removeAllAnimations];
         [self.batchBar.layer removeAllAnimations];
         self.startButton.hidden = !showStart;
         self.startButton.alpha = showStart ? (self.startButton.enabled ? 1.0 : 0.4) : 1.0;
+        self.detectButton.hidden = !showStart;
+        self.detectButton.alpha = showStart ? (self.detectButton.enabled ? 1.0 : 0.4) : 1.0;
         self.statusLabel.hidden = !showStatus;
         self.statusLabel.alpha = 1.0;
         self.batchBar.hidden = !showBar;
@@ -2833,6 +3545,10 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
             self.startButton.hidden = NO;
             self.startButton.alpha = 0.0;
         }
+        if (self.detectButton.hidden) {
+            self.detectButton.hidden = NO;
+            self.detectButton.alpha = 0.0;
+        }
         if (self.statusLabel.hidden) {
             self.statusLabel.hidden = NO;
             self.statusLabel.alpha = 0.0;
@@ -2846,12 +3562,15 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
             self.batchBar.alpha = 1.0;
             self.batchBar.transform = CGAffineTransformIdentity;
             self.startButton.alpha = 0.0;
+            self.detectButton.alpha = 0.0;
             self.statusLabel.alpha = 0.0;
         } completion:^(BOOL finished) {
             if (generation != self.selectionTransitionID || !self.selecting) return;
             self.startButton.hidden = YES;
+            self.detectButton.hidden = YES;
             self.statusLabel.hidden = YES;
             self.startButton.alpha = 1.0;
+            self.detectButton.alpha = 1.0;
             self.statusLabel.alpha = 1.0;
             [UIView animateWithDuration:0.16
                                   delay:0
@@ -2877,11 +3596,16 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
         self.startButton.hidden = NO;
         self.startButton.alpha = 0.0;
     }
+    if (self.detectButton.hidden) {
+        self.detectButton.hidden = NO;
+        self.detectButton.alpha = 0.0;
+    }
     if (self.statusLabel.hidden) {
         self.statusLabel.hidden = NO;
         self.statusLabel.alpha = 0.0;
     }
     CGFloat startTarget = self.startButton.enabled ? 1.0 : 0.4;
+    CGFloat detectTarget = self.detectButton.enabled ? 1.0 : 0.4;
     [UIView animateWithDuration:0.24
                           delay:0
                         options:(UIViewAnimationOptionCurveEaseOut |
@@ -2889,6 +3613,7 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
                                  UIViewAnimationOptionAllowUserInteraction)
                      animations:^{
         self.startButton.alpha = startTarget;
+        self.detectButton.alpha = detectTarget;
         self.statusLabel.alpha = 1.0;
         self.batchBar.alpha = 0.0;
         self.batchBar.transform = CGAffineTransformMakeTranslation(0, 18.0);
@@ -3207,7 +3932,7 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
                 finalStatus = T(@"已取消");
                 [weakSelf appendLog:T(@"已取消")];
             } else {
-                weakSelf.progress.progress = 1.0;
+                [weakSelf.progress setProgress:1.0 animated:YES];
                 weakSelf.progress.accessibilityValue = @"100%";
                 finalStatus = OPF(@"批量完成：成功 %lu，失败 %lu",
                                   (unsigned long)okCount, (unsigned long)failures.count);
@@ -3411,6 +4136,68 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
                 self.statusLabel.text = T(@"失败");
             }
             if (cancelled || out) [self announce:self.statusLabel.text];
+        });
+    });
+}
+
+- (void)detectTapped
+{
+    if (self.busy || self.selecting || self.selectedPath.length == 0) return;
+    for (OPFileRow *r in self.rows) [r closeSwipeAnimated:NO];
+    self.busy = YES;
+    OPCancelReset();
+    self.cancelItem.enabled = YES;
+    self.progress.hidden = NO;
+    self.progress.progress = 0.0;
+    self.progress.accessibilityValue = @"0%";
+    [self.logText setString:@""];
+    self.logView.text = @"";
+    [self updateActionState];
+    if (!self.logExpanded) { self.logExpanded = YES; [self applyLogStateAnimated:YES]; }
+    [self appendLog:T(@"开始检测…")];
+    [self beginProgressTrackingWithContext:OPF(@"正在检测：%@", self.selectedPath.lastPathComponent)
+                              announcement:T(@"开始检测…")];
+
+    NSString *src = self.selectedPath;
+    __weak typeof(self) weakUI = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        OPEngine *eng = [[OPEngine alloc] init];
+        eng.delegate = weakUI;
+        NSString *err = nil;
+        NSDictionary *res = [eng inspectIPA:src error:&err];
+        BOOL cancelled = eng.cancelled;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakUI) strongUI = weakUI;
+            if (!strongUI) return;
+            strongUI.busy = NO;
+            [strongUI stopProgressTracking];
+            strongUI.progress.hidden = YES;
+            strongUI.progress.progress = 0.0;
+            strongUI.progress.accessibilityValue = @"0%";
+            NSString *finalStatus = T(@"检测失败");
+            OPDetectSheet *sheet = nil;
+            if (cancelled) {
+                finalStatus = T(@"已取消");
+                [strongUI appendLog:T(@"已取消")];
+            } else if (res) {
+                BOOL patched = [res[@"patched"] boolValue];
+                finalStatus = T(@"检测完成");
+                [strongUI appendLog:patched ? T(@"已经处理过") : T(@"可以处理")];
+                sheet = [[OPDetectSheet alloc] init];
+                sheet.result = res;
+                sheet.patched = patched;
+                sheet.modalPresentationStyle = UIModalPresentationFormSheet;
+                if (@available(iOS 13.0, *)) sheet.modalInPresentation = NO;
+                __weak typeof(strongUI) weakVC = strongUI;
+                sheet.onProcess = ^{ [weakVC startTapped]; };
+            } else {
+                [strongUI appendLog:OPF(@"✗ %@", err ?: T(@"未知错误"))];
+                [strongUI presentError:err ?: T(@"未知错误") title:T(@"检测失败")];
+            }
+            [strongUI updateActionState];
+            strongUI.statusLabel.text = finalStatus;
+            if (cancelled || res) [strongUI announce:finalStatus];
+            if (sheet) [strongUI presentViewController:sheet animated:YES completion:nil];
         });
     });
 }
@@ -3669,13 +4456,12 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
             return;
         }
         NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
-        if (![json isKindOfClass:[NSDictionary class]]) return;
-        NSString *tag = json[@"tag_name"];
-        NSString *body = [json[@"body"] isKindOfClass:[NSString class]] ? json[@"body"] : @"";
+        NSString *tag = nil;
+        NSString *body = @"";
         NSString *download = nil;
-        for (NSDictionary *a in json[@"assets"]) {
-            NSString *name = [[a[@"name"] description] lowercaseString];
-            if ([name hasSuffix:@".ipa"]) { download = a[@"browser_download_url"]; break; }
+        if (!OPParseLatestRelease(json, &tag, &body, &download)) {
+            OPDebugUI(@"更新检查返回的内容不完整");
+            return;
         }
         OPDebugUI(@"远端最新 %@", tag);
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -3703,23 +4489,156 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
     OPUpdateSheet *sheet = [[OPUpdateSheet alloc] init];
     sheet.versionText = shown;
     sheet.notes = OPPlainReleaseNotes(body);
+    if (download.length == 0) {
+        /* No IPA asset: "Update" falls back to the release page, so do not
+           promise an in-app download or a TrollStore hand-off. */
+        sheet.installHint = nil;
+    } else if (OPInstalledThroughTrollStore()) {
+        sheet.installHint = [@[T(@"检测到巨魔：下载完成后会自动调用巨魔安装。"),
+                               T(@"如果打开了「放大器」，请在巨魔设置里开启 URL Scheme。")]
+                             componentsJoinedByString:@"\n"];
+    } else {
+        sheet.installHint = T(@"未检测到巨魔：下载完成后请选择签名软件打开更新包。");
+    }
     sheet.modalPresentationStyle = UIModalPresentationFormSheet;
     if (@available(iOS 13.0, *)) sheet.modalInPresentation = NO;
 
     __weak typeof(self) weakSelf = self;
     sheet.onUpdate = ^{
-        NSString *url = download.length ? download : [OP_REPO_URL stringByAppendingString:@"/releases/latest"];
-        OPDebugUI(@"打开下载 %@", url);
-        [[UIApplication sharedApplication] openURL:[NSURL URLWithString:url]
-                                           options:@{}
-                                 completionHandler:nil];
-        (void)weakSelf;
+        if (download.length) {
+            [weakSelf startUpdateDownload:download version:shown];
+        } else {
+            NSString *url = [OP_REPO_URL stringByAppendingString:@"/releases/latest"];
+            OPDebugUI(@"打开发布页 %@", url);
+            [[UIApplication sharedApplication] openURL:[NSURL URLWithString:url]
+                                               options:@{}
+                                     completionHandler:nil];
+        }
     };
     sheet.onSkip = ^{
         [[NSUserDefaults standardUserDefaults] setObject:tag forKey:@"OPSkipVersion"];
         OPDebugUI(@"不再提醒 %@", tag);
     };
     [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)startUpdateDownload:(NSString *)urlString version:(NSString *)version
+{
+    if (urlString.length == 0 || self.busy) return;
+    NSString *name = [urlString lastPathComponent];
+    if (name.length == 0 || ![name.lowercaseString hasSuffix:@".ipa"]) {
+        name = [NSString stringWithFormat:@"OreUI-Patcher-%@.ipa", OPSafeFilenameComponent(version)];
+    }
+    NSString *dir = [OPDocumentsPath() stringByAppendingPathComponent:@"Updates"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                              withIntermediateDirectories:YES
+                                               attributes:nil
+                                                    error:NULL];
+    NSString *dest = [dir stringByAppendingPathComponent:name];
+    OPDownloadSheet *sheet = [[OPDownloadSheet alloc] init];
+    sheet.urlString = urlString;
+    sheet.fileName = name;
+    sheet.destinationPath = dest;
+    sheet.modalPresentationStyle = UIModalPresentationFormSheet;
+    if (@available(iOS 13.0, *)) sheet.modalInPresentation = YES;
+    __weak typeof(self) weakSelf = self;
+    sheet.onFinished = ^(NSString *path, NSError *error) {
+        [weakSelf downloadedUpdate:path error:error version:version];
+    };
+    sheet.onCancel = ^{
+        OPDebugUI(@"更新下载已取消");
+    };
+    OPDebugUI(@"开始应用内下载 %@", urlString);
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)downloadedUpdate:(NSString *)path error:(NSError *)error version:(NSString *)version
+{
+    if (error || path.length == 0) {
+        if (error.code == NSURLErrorCancelled) return;
+        if (path.length > 0) {
+            [[NSFileManager defaultManager] removeItemAtPath:path error:NULL];
+            [[NSFileManager defaultManager] removeItemAtPath:[path stringByAppendingString:@".version"] error:NULL];
+        }
+        NSString *msg = error.localizedDescription ?: T(@"下载失败");
+        [self appendLog:OPF(@"✗ %@", msg)];
+        [self presentError:msg title:T(@"下载失败")];
+        return;
+    }
+    NSString *verifyError = OPValidateUpdateIPA(path, version);
+    if (verifyError.length) {
+        [[NSFileManager defaultManager] removeItemAtPath:path error:NULL];
+        [[NSFileManager defaultManager] removeItemAtPath:[path stringByAppendingString:@".version"] error:NULL];
+        [self appendLog:OPF(@"✗ %@", verifyError)];
+        [self presentError:verifyError title:T(@"更新包校验失败")];
+        return;
+    }
+    /* Mark which version this package installs. The newly installed version
+       removes it on first launch once the running version catches up. */
+    if (version.length > 0) {
+        NSString *sidecar = [path stringByAppendingString:@".version"];
+        [version writeToFile:sidecar atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+    }
+    [self appendLog:OPF(@"已下载更新包：%@", path.lastPathComponent)];
+
+    if (OPInstalledThroughTrollStore()) {
+        NSURL *fileURL = [NSURL fileURLWithPath:path];
+        NSURL *installURL = OPTrollStoreInstallURL(fileURL.absoluteString);
+        if (installURL) {
+            [self appendLog:T(@"已交给巨魔安装")];
+            self.statusLabel.text = T(@"已交给巨魔安装");
+            __weak typeof(self) weakSelf = self;
+            [[UIApplication sharedApplication] openURL:installURL
+                                               options:@{}
+                                     completionHandler:^(BOOL success) {
+                if (success) return;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [weakSelf presentUpdateCannotOpenTrollStore:path];
+                });
+            }];
+            return;
+        }
+        [self presentUpdateCannotOpenTrollStore:path];
+        return;
+    }
+
+    self.statusLabel.text = T(@"更新包已下载，请选择签名软件打开");
+    [self appendLog:T(@"未检测到巨魔，改为打开分享面板选择签名软件")];
+    [self shareUpdateIPA:path];
+}
+
+- (void)shareUpdateIPA:(NSString *)path
+{
+    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) return;
+    NSURL *url = [NSURL fileURLWithPath:path];
+    UIActivityViewController *vc = [[UIActivityViewController alloc] initWithActivityItems:@[url]
+                                                                    applicationActivities:nil];
+    if (vc.popoverPresentationController) {
+        vc.popoverPresentationController.sourceView = self.view;
+        vc.popoverPresentationController.sourceRect =
+            CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+    }
+    [self presentViewController:vc animated:YES completion:nil];
+}
+
+- (void)presentUpdateCannotOpenTrollStore:(NSString *)path
+{
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:T(@"无法调用巨魔安装")
+                                                              message:T(@"请在巨魔设置里开启 URL Scheme，或改用签名软件安装。")
+                                                       preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [a addAction:[UIAlertAction actionWithTitle:T(@"选择签名软件")
+                                          style:UIAlertActionStyleDefault
+                                        handler:^(UIAlertAction *x) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [weakSelf shareUpdateIPA:path];
+        });
+    }]];
+    [a addAction:[UIAlertAction actionWithTitle:T(@"取消")
+                                          style:UIAlertActionStyleCancel
+                                        handler:nil]];
+    [self presentViewController:a animated:YES completion:nil];
 }
 
 - (void)openGroupChat
@@ -3984,7 +4903,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
         }
         if (overall < 0.0f) overall = 0.0f;
         if (overall > 1.0f) overall = 1.0f;
-        [self.progress setProgress:overall animated:NO];
+        [self.progress setProgress:overall animated:YES];
         self.progress.accessibilityValue = [NSString stringWithFormat:@"%d%%",
                                             (int)lroundf(overall * 100.0f)];
         if (!self.cancelling) {
@@ -4411,6 +5330,137 @@ static int runLocate(const char *path)
     return 0;
 }
 
+static int runInspect(const char *path)
+{
+    OPCLIDelegate *del = [[OPCLIDelegate alloc] init];
+    OPEngine *eng = [[OPEngine alloc] init];
+    eng.delegate = del;
+    NSString *err = nil;
+    NSDictionary *res = [eng inspectIPA:[NSString stringWithUTF8String:path] error:&err];
+    if (!res) {
+        fprintf(stderr, "FAILED: %s\n", (err ?: @"unknown").UTF8String);
+        return 1;
+    }
+    NSString *method = res[@"method"] ?: @"?";
+    NSString *why = res[@"why"] ?: @"?";
+    NSString *version = res[@"version"] ?: @"?";
+    NSString *build = res[@"build"] ?: @"?";
+    NSString *bundle = res[@"bundleId"] ?: @"?";
+    NSString *exe = res[@"exe"] ?: @"?";
+    printf("patched=%d method=%s offset=0x%08llX score=%d why=%s version=%s (%s) bundle=%s exe=%s bin=%llu\n",
+           [res[@"patched"] intValue], method.UTF8String,
+           [res[@"offset"] unsignedLongLongValue], [res[@"score"] intValue], why.UTF8String,
+           version.UTF8String, build.UTF8String, bundle.UTF8String, exe.UTF8String,
+           [res[@"binSize"] unsignedLongLongValue]);
+    return 0;
+}
+
+static int runTrollStoreCheck(void)
+{
+    UIApplication *app = [UIApplication sharedApplication];
+    BOOL canMagnifier = [app canOpenURL:[NSURL URLWithString:@"apple-magnifier://"]];
+    BOOL canTrollStore = [app canOpenURL:[NSURL URLWithString:@"trollstore://"]];
+    printf("installedThroughTrollStore=%d canMagnifierScheme=%d canTrollstoreScheme=%d\n",
+           OPInstalledThroughTrollStore() ? 1 : 0, canMagnifier ? 1 : 0, canTrollStore ? 1 : 0);
+    return 0;
+}
+
+static int runUpdateParseTest(void)
+{
+    NSArray *cases = @[
+        @{@"tag_name": @"v1.9.5",
+          @"body": @"notes",
+          @"assets": @[@{@"name": @"OreUI-Patcher-1.9.5.ipa",
+                         @"browser_download_url": @"https://example.com/OreUI-Patcher-1.9.5.ipa"}]},
+        @{@"tag_name": @123, @"assets": @"not-an-array"},
+        @{},
+        @{@"tag_name": @"v1.9.5",
+          @"assets": @[@"bad",
+                       @{@"name": @"readme.txt", @"browser_download_url": @"https://example.com/readme.txt"},
+                       @{@"name": @"OreUI-Patcher-1.9.5.ipa",
+                         @"browser_download_url": @"https://example.com/OreUI-Patcher-1.9.5.ipa"}]},
+        @{@"tag_name": @"v1.9.5",
+          @"assets": @[@{@"name": @"OreUI-Patcher-1.9.5.ipa",
+                         @"browser_download_url": @"javascript:alert(1)"}]}
+    ];
+    for (NSUInteger i = 0; i < cases.count; i++) {
+        NSString *tag = nil;
+        NSString *body = nil;
+        NSString *download = nil;
+        BOOL ok = OPParseLatestRelease(cases[i], &tag, &body, &download);
+        printf("case %lu ok=%d tag=%s download=%s\n", (unsigned long)i, ok ? 1 : 0,
+               (tag ?: @"(nil)").UTF8String, (download ?: @"(none)").UTF8String);
+    }
+    return 0;
+}
+
+static int runTrollStoreURLTest(const char *path)
+{
+    NSString *fileURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]].absoluteString;
+    NSURL *installURL = OPTrollStoreInstallURL(fileURL);
+    printf("%s\n", (installURL.absoluteString ?: @"(nil)").UTF8String);
+    return installURL ? 0 : 1;
+}
+
+static int runDownloadTest(const char *urlString, const char *version)
+{
+    OPDownloadSheet *sheet = [[OPDownloadSheet alloc] init];
+    sheet.urlString = [NSString stringWithUTF8String:urlString];
+    sheet.fileName = @"update.ipa";
+    sheet.destinationPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"op_downloadtest.ipa"];
+    __block BOOL done = NO;
+    __block NSString *saved = nil;
+    __block NSError *err = nil;
+    sheet.onFinished = ^(NSString *path, NSError *error) {
+        saved = path;
+        err = error;
+        done = YES;
+    };
+    UIWindow *win = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 390, 844)];
+    win.rootViewController = sheet;
+    [win makeKeyAndVisible];
+    [sheet loadViewIfNeeded];
+    NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:30.0];
+    while (!done && [limit timeIntervalSinceNow] > 0) {
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                                 beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+    }
+    if (!done) {
+        fprintf(stderr, "download test timed out\n");
+        return 1;
+    }
+    if (err || saved.length == 0) {
+        fprintf(stderr, "download failed: %s\n", (err.localizedDescription ?: @"unknown").UTF8String);
+        return 1;
+    }
+    NSString *verifyError = OPValidateUpdateIPA(saved, [NSString stringWithUTF8String:version]);
+    printf("downloaded=%s bytes=%llu verified=%d error=%s\n",
+           saved.UTF8String,
+           [[[NSFileManager defaultManager] attributesOfItemAtPath:saved error:NULL][NSFileSize] unsignedLongLongValue],
+           verifyError.length == 0 ? 1 : 0,
+           (verifyError ?: @"").UTF8String);
+    return verifyError.length == 0 ? 0 : 1;
+}
+
+static int runUpdateFlowTest(const char *ipaPath, const char *version)
+{
+    OPViewController *vc = [[OPViewController alloc] init];
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+    UIWindow *win = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 390, 844)];
+    win.rootViewController = nav;
+    [win makeKeyAndVisible];
+    [vc loadViewIfNeeded];
+    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.3]];
+    NSString *path = [NSString stringWithUTF8String:ipaPath];
+    [vc downloadedUpdate:path error:nil version:[NSString stringWithUTF8String:version]];
+    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:1.2]];
+    UIViewController *presented = vc.presentedViewController;
+    printf("presented=%s trollstore=%d\n",
+           presented ? NSStringFromClass(presented.class).UTF8String : "(none)",
+           OPInstalledThroughTrollStore() ? 1 : 0);
+    return presented ? 0 : 1;
+}
+
 static int runUpdateDemo(int argc, char *argv[]);
 
 
@@ -4429,6 +5479,11 @@ static int runUpdateDemo(int argc, char *argv[])
     OPUpdateSheet *sheet = [[OPUpdateSheet alloc] init];
     sheet.versionText = @"1.8.1";
     sheet.notes = OPPlainReleaseNotes(raw ?: @"- 示例更新日志\n- 第二行");
+    sheet.installHint = OPInstalledThroughTrollStore()
+        ? [@[T(@"检测到巨魔：下载完成后会自动调用巨魔安装。"),
+             T(@"如果打开了「放大器」，请在巨魔设置里开启 URL Scheme。")]
+           componentsJoinedByString:@"\n"]
+        : T(@"未检测到巨魔：下载完成后请选择签名软件打开更新包。");
 
     UIWindow *win = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, w, h)];
     win.rootViewController = sheet;
@@ -4483,6 +5538,55 @@ static int runAboutDemo(int argc, char *argv[])
     NSData *png = UIImagePNGRepresentation(img);
     BOOL ok = [png writeToFile:out atomically:YES];
     printf("aboutdemo ok=%d bytes=%lu\n", (int)ok, (unsigned long)png.length);
+    return ok ? 0 : 1;
+}
+
+static int runDetectDemo(int argc, char *argv[])
+{
+    if (argc < 7) {
+        fprintf(stderr, "usage: OreUIPatcher detectdemo <w> <h> <scale> <out.png> <ipa> [patched]\n");
+        return 2;
+    }
+    CGFloat w = (CGFloat)atof(argv[2]);
+    CGFloat h = (CGFloat)atof(argv[3]);
+    NSString *out = [NSString stringWithUTF8String:argv[5]];
+    NSString *ipa = [NSString stringWithUTF8String:argv[6]];
+    OPCLIDelegate *del = [[OPCLIDelegate alloc] init];
+    OPEngine *eng = [[OPEngine alloc] init];
+    eng.delegate = del;
+    NSString *err = nil;
+    NSDictionary *res = [eng inspectIPA:ipa error:&err];
+    if (!res) {
+        fprintf(stderr, "detectdemo inspect failed: %s\n", (err ?: @"unknown").UTF8String);
+        return 1;
+    }
+    OPDetectSheet *sheet = [[OPDetectSheet alloc] init];
+    sheet.result = res;
+    sheet.patched = (argc >= 8 && strcmp(argv[7], "patched") == 0) ? YES : [res[@"patched"] boolValue];
+
+    UIWindow *win = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, w, h)];
+    win.rootViewController = sheet;
+    [win makeKeyAndVisible];
+    [sheet loadViewIfNeeded];
+    sheet.view.frame = win.bounds;
+    [sheet.view setNeedsLayout];
+    [sheet.view layoutIfNeeded];
+    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.3]];
+    [sheet.view layoutIfNeeded];
+
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.scale = 2.0;
+    fmt.opaque = YES;
+    UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(w, h) format:fmt];
+    UIImage *img = [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        CGContextRef cg = ctx.CGContext;
+        UIGraphicsPushContext(cg);
+        [win.layer renderInContext:cg];
+        UIGraphicsPopContext();
+    }];
+    NSData *png = UIImagePNGRepresentation(img);
+    BOOL ok = [png writeToFile:out atomically:YES];
+    printf("detectdemo %s ok=%d bytes=%lu\n", out.UTF8String, (int)ok, (unsigned long)png.length);
     return ok ? 0 : 1;
 }
 
@@ -4568,6 +5672,30 @@ static int runSnapshot(int argc, char *argv[])
         [vc toggleSelecting];
         [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.6]];
         [vc toggleSelecting];
+    }
+    if (getenv("OP_SELECT_FILE")) {
+        NSString *p = [NSString stringWithUTF8String:getenv("OP_SELECT_FILE")];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:p]) {
+            vc.selectedPath = p;
+            [vc syncSelection];
+            [vc updateActionState];
+        }
+    }
+    if (getenv("OP_DETECT")) {
+        [vc detectTapped];
+        NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:20.0];
+        while (vc.busy && [limit timeIntervalSinceNow] > 0) {
+            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                                     beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
+        }
+        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.8]];
+    }
+    if (getenv("OP_DOWNLOAD_URL")) {
+        NSString *u = [NSString stringWithUTF8String:getenv("OP_DOWNLOAD_URL")];
+        NSString *v = getenv("OP_DOWNLOAD_VERSION")
+            ? [NSString stringWithUTF8String:getenv("OP_DOWNLOAD_VERSION")] : @"";
+        [vc startUpdateDownload:u version:v];
+        [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:3.0]];
     }
     [nav.view setNeedsLayout];
     [nav.view layoutIfNeeded];
@@ -4742,6 +5870,24 @@ int main(int argc, char *argv[])
         if (argc >= 3 && strcmp(argv[1], "locate") == 0) {
             return runLocate(argv[2]);
         }
+        if (argc >= 3 && strcmp(argv[1], "inspect") == 0) {
+            return runInspect(argv[2]);
+        }
+        if (argc >= 2 && strcmp(argv[1], "trollstorecheck") == 0) {
+            return runTrollStoreCheck();
+        }
+        if (argc >= 2 && strcmp(argv[1], "updateparsetest") == 0) {
+            return runUpdateParseTest();
+        }
+        if (argc >= 4 && strcmp(argv[1], "downloadtest") == 0) {
+            return runDownloadTest(argv[2], argv[3]);
+        }
+        if (argc >= 4 && strcmp(argv[1], "updateflowtest") == 0) {
+            return runUpdateFlowTest(argv[2], argv[3]);
+        }
+        if (argc >= 3 && strcmp(argv[1], "tsurltest") == 0) {
+            return runTrollStoreURLTest(argv[2]);
+        }
         if (argc >= 3 && strcmp(argv[1], "importtest") == 0) {
             return runImportTest(argv[2]);
         }
@@ -4757,6 +5903,9 @@ int main(int argc, char *argv[])
         if (argc >= 7 && strcmp(argv[1], "updatedemo") == 0) {
             return runUpdateDemo(argc, argv);
         }
+        if (argc >= 7 && strcmp(argv[1], "detectdemo") == 0) {
+            return runDetectDemo(argc, argv);
+        }
         if (argc >= 2 && strcmp(argv[1], "updatecheck") == 0) {
             NSString *cur = [[[NSBundle mainBundle] infoDictionary] objectForKey:@"CFBundleShortVersionString"] ?: @"0";
             __block BOOL done = NO;
@@ -4765,15 +5914,18 @@ int main(int argc, char *argv[])
             [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
                 if (err || !data) { fprintf(stderr, "fetch failed: %s\n", err.localizedDescription.UTF8String); done = YES; return; }
                 NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
-                NSString *tag = j[@"tag_name"] ?: @"?";
+                NSString *tag = nil;
+                NSString *body = @"";
                 NSString *dl = nil;
-                for (NSDictionary *a in j[@"assets"]) {
-                    if ([[a[@"name"] description].lowercaseString hasSuffix:@".ipa"]) { dl = a[@"browser_download_url"]; break; }
+                if (!OPParseLatestRelease(j, &tag, &body, &dl)) {
+                    fprintf(stderr, "invalid release payload\n");
+                    done = YES;
+                    return;
                 }
                 printf("current=%s latest=%s newer=%d\n", cur.UTF8String, tag.UTF8String,
                        (int)OPVersionIsNewer(tag, cur));
                 printf("download=%s\n", dl.length ? dl.UTF8String : "(none)");
-                NSString *notes = OPPlainReleaseNotes(j[@"body"] ?: @"");
+                NSString *notes = OPPlainReleaseNotes(body);
                 printf("notes(%lu)=%.120s\n", (unsigned long)notes.length, notes.UTF8String);
                 done = YES;
             }] resume];

@@ -15,7 +15,7 @@
 把你自己砸壳的 `Minecraft.ipa` 丢进 App，它负责定位 `getTechStackForScreen`、把函数头 8 字节改成
 `mov w0, #0; ret`，再流式重打包出一个 `*_No_oreui.ipa`。
 
-全程离线，不联网，产物未签名（签名交给你自己的证书）。
+处理全程离线、不上传；只有检查更新 / 下载更新时会访问 GitHub。产物未签名（签名交给你自己的证书）。
 国际版与**网易版**都支持（网易版为实测结果，封号风险自负）。
 
 ---
@@ -44,7 +44,8 @@
 - **资源**：内置「下载成品包」入口（网盘），以及 GitHub 仓库链接
 - **调试日志**：可开启、可分享（失败弹窗内也能直接发）、可清理
 - **分区标题图标**：五个主要分区在 iOS 13+ 用 SF Symbols 图标，不再叠加编号；iOS 12 保留「N · 标题」文字
-- **启动检查更新**：读取 GitHub Releases 最新版本，有新版弹更新日志，可选「更新 / 此版本不再提醒 / 忽略」
+- **启动检查更新 / 应用内下载更新**：读取 GitHub Releases 最新版本，有新版弹更新日志；点「更新」后在 App 内下载 IPA（显示进度、可取消）。若当前 App 是通过 TrollStore 安装的，下载完成后自动交给 TrollStore 安装；否则自动打开系统分享面板，让你选择 ESign / Feather / AltStore 等签名软件重签安装。更新面板会显示检测到的安装方式；安装新版本后首次启动会自动清理下载好的更新包
+- **检测能否处理**：处理前可点「检测能否处理」：只解包主程序并定位 `getTechStackForScreen`，不写补丁、不生成产物；用可滚动的结果面板显示版本、包名、定位方式、偏移、特征（与「关于」面板同风格），可直接「开始处理」或「关闭」。进度条使用系统动画平滑推进，检测完成后会复位，不会残留；已经处理过的包会直接提示，不会重复处理
 - **处理中可取消**：长时间处理时右上角出现「取消」，屏幕保持常亮，避免自动锁屏；批量处理也能中途取消
 - **磁盘空间检查**：开始前确认「源包 + 解出的主程序 + 64 MB」的空间，不够会直接提示所需和可用容量
 - **中断不留坏包**：产物先写 `.partial`，校验通过后才改成正式文件名；取消或进程被杀不会在列表里留下半成品
@@ -76,7 +77,8 @@
 - **iPad**：支持全部四个方向、`UIRequiresFullScreen = NO`（可分屏）
 
 已知限制：iOS 12/13 的全面屏设备没有自定义启动图，可能以兼容模式（上下黑边）启动；
-iOS 14+ 用 `UILaunchScreen` 不受影响。
+iOS 14+ 用 `UILaunchScreen` 不受影响。自动交给 TrollStore 安装依赖 TrollStore 的 URL Scheme Enabled；
+如果打开的是系统「放大器」，请在 TrollStore 设置里开启。
 
 ## 3. 目录
 
@@ -108,7 +110,8 @@ SDK=/path/to/iPhoneOS.sdk OUT=/tmp/build sh build.sh
 ```bash
 clang -target arm64-apple-ios12.0 -isysroot "$SDK" -fobjc-arc -O2 \
       app/main.m core/macho.c core/zipipa.c \
-      -framework UIKit -framework Foundation -framework CoreGraphics -lz \
+      -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore \
+      -framework ImageIO -framework Security -lz \
       -o "Payload/OreUI Patcher.app/OreUIPatcher"
 ```
 

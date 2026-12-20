@@ -25,6 +25,7 @@ clang -target arm64-apple-ios12.0 \
       -I "$SRC/core" \
       "$SRC/app/main.m" "$SRC/core/macho.c" "$SRC/core/zipipa.c" "$SRC/core/inject.c" \
       -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore -framework ImageIO \
+      -framework Security \
       $UTI_FLAGS \
       -lz \
       -o "$BUNDLE/OreUIPatcher"
