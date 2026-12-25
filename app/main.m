@@ -1779,8 +1779,9 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
 @interface OPAboutSheet : UIViewController
 @property (nonatomic, copy) NSString *versionText;
 @property (nonatomic, strong) UIStackView *contentStack;
-@property (nonatomic, strong) UIStackView *headerStack;
+@property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, strong) UILabel *subLabel;
+@property (nonatomic, strong) UIButton *doneButton;
 @end
 
 @implementation OPAboutSheet
@@ -1804,6 +1805,7 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
     self.view.backgroundColor = OPCardBG();
 
     UILabel *title = OPLabel(T(@"关于"), OPFont(UIFontTextStyleTitle2, UIFontWeightBold), OPLabelColor());
+    self.titleLabel = title;
     UILabel *sub = OPLabel([NSString stringWithFormat:@"%@ %@", T(@"版本"), self.versionText ?: @"?"],
                            OPFont(UIFontTextStyleFootnote, UIFontWeightRegular), OPSecondaryLabelColor());
     self.subLabel = sub;
@@ -1858,22 +1860,13 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
     done.contentEdgeInsets = UIEdgeInsetsMake(12, 16, 12, 16);
     [done.heightAnchor constraintGreaterThanOrEqualToConstant:48.0].active = YES;
     done.titleLabel.numberOfLines = 1;
-    [done setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-    [done setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    self.doneButton = done;
 
-    [title setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
-    [title setContentCompressionResistancePriority:UILayoutPriorityDefaultHigh forAxis:UILayoutConstraintAxisHorizontal];
-    UIStackView *header = [[UIStackView alloc] initWithArrangedSubviews:@[title, done]];
-    header.axis = UILayoutConstraintAxisHorizontal;
-    header.alignment = UIStackViewAlignmentCenter;
-    header.spacing = 12.0;
-    self.headerStack = header;
-
-    UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:@[header, sub, scroll]];
+    UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:@[title, sub, scroll, done]];
     box.axis = UILayoutConstraintAxisVertical;
     box.spacing = 12.0;
     box.translatesAutoresizingMaskIntoConstraints = NO;
-    [box setCustomSpacing:2.0 afterView:header];
+    [box setCustomSpacing:2.0 afterView:title];
     [box setCustomSpacing:14.0 afterView:sub];
     [self.view addSubview:box];
 
@@ -1898,15 +1891,16 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
     }
     if (width < 320.0) width = 320.0;
     const CGFloat contentWidth = width - 40.0;
-    CGSize headerFit = [self.headerStack systemLayoutSizeFittingSize:CGSizeMake(contentWidth, UILayoutFittingCompressedSize.height)
-                                        withHorizontalFittingPriority:UILayoutPriorityRequired
-                                              verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
+    CGSize titleFit = [self.titleLabel sizeThatFits:CGSizeMake(contentWidth, CGFLOAT_MAX)];
     CGSize subFit = [self.subLabel sizeThatFits:CGSizeMake(contentWidth, CGFLOAT_MAX)];
     CGSize contentFit = [self.contentStack systemLayoutSizeFittingSize:CGSizeMake(contentWidth, UILayoutFittingCompressedSize.height)
                                           withHorizontalFittingPriority:UILayoutPriorityRequired
                                                 verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
-    CGFloat height = 20.0 + headerFit.height + 2.0 + subFit.height + 14.0
-        + MAX(contentFit.height, 120.0) + 16.0;
+    CGSize doneFit = [self.doneButton systemLayoutSizeFittingSize:CGSizeMake(contentWidth, UILayoutFittingCompressedSize.height)
+                                         withHorizontalFittingPriority:UILayoutPriorityRequired
+                                               verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
+    CGFloat height = 20.0 + titleFit.height + 2.0 + subFit.height + 14.0
+        + MAX(contentFit.height, 120.0) + 12.0 + doneFit.height + 16.0;
     if (@available(iOS 11.0, *)) {
         if (self.view.window) {
             CGFloat maxHeight = CGRectGetHeight(self.view.window.bounds) - 80.0;
@@ -1924,7 +1918,8 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
 
 @interface OPShareImportSheet : UIViewController
 @property (nonatomic, strong) UIStackView *contentStack;
-@property (nonatomic, strong) UIStackView *headerStack;
+@property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) UIButton *doneButton;
 @end
 
 @implementation OPShareImportSheet
@@ -1936,6 +1931,7 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
 
     UILabel *title = OPLabel(T(@"从其他 App 分享导入"),
                              OPFont(UIFontTextStyleTitle2, UIFontWeightBold), OPLabelColor());
+    self.titleLabel = title;
 
     UIButton *done = [[OPMultilineButton alloc] initWithFrame:CGRectZero];
     [done setTitle:T(@"完成") forState:UIControlStateNormal];
@@ -1950,16 +1946,7 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
     done.translatesAutoresizingMaskIntoConstraints = NO;
     done.contentEdgeInsets = UIEdgeInsetsMake(12, 16, 12, 16);
     [done.heightAnchor constraintGreaterThanOrEqualToConstant:48.0].active = YES;
-    [done setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-    [done setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-
-    [title setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
-    [title setContentCompressionResistancePriority:UILayoutPriorityDefaultHigh forAxis:UILayoutConstraintAxisHorizontal];
-    UIStackView *header = [[UIStackView alloc] initWithArrangedSubviews:@[title, done]];
-    header.axis = UILayoutConstraintAxisHorizontal;
-    header.alignment = UIStackViewAlignmentCenter;
-    header.spacing = 12.0;
-    self.headerStack = header;
+    self.doneButton = done;
 
     UILabel *message = OPLabel(@"在「文件」App 里长按 .ipa → 点「分享」→ 在列表里选「去OreUI打包」。\n\n导入后会自动选中它，回到这里点「开始处理」就行。",
                                 OPFont(UIFontTextStyleSubheadline, UIFontWeightRegular), OPLabelColor());
@@ -1980,7 +1967,7 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
         [content.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor],
     ]];
 
-    UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:@[header, scroll]];
+    UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:@[title, scroll, done]];
     box.axis = UILayoutConstraintAxisVertical;
     box.spacing = 12.0;
     box.translatesAutoresizingMaskIntoConstraints = NO;
@@ -2007,13 +1994,15 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
     }
     if (width < 320.0) width = 320.0;
     const CGFloat contentWidth = width - 40.0;
-    CGSize headerFit = [self.headerStack systemLayoutSizeFittingSize:CGSizeMake(contentWidth, UILayoutFittingCompressedSize.height)
-                                        withHorizontalFittingPriority:UILayoutPriorityRequired
-                                              verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
+    CGSize titleFit = [self.titleLabel sizeThatFits:CGSizeMake(contentWidth, CGFLOAT_MAX)];
     CGSize contentFit = [self.contentStack systemLayoutSizeFittingSize:CGSizeMake(contentWidth, UILayoutFittingCompressedSize.height)
                                           withHorizontalFittingPriority:UILayoutPriorityRequired
                                                 verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
-    CGFloat height = 20.0 + headerFit.height + 12.0 + MAX(contentFit.height, 60.0) + 16.0;
+    CGSize doneFit = [self.doneButton systemLayoutSizeFittingSize:CGSizeMake(contentWidth, UILayoutFittingCompressedSize.height)
+                                         withHorizontalFittingPriority:UILayoutPriorityRequired
+                                               verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
+    CGFloat height = 20.0 + titleFit.height + 12.0 + MAX(contentFit.height, 60.0)
+        + 12.0 + doneFit.height + 16.0;
     if (@available(iOS 11.0, *)) {
         if (self.view.window) {
             CGFloat maxHeight = CGRectGetHeight(self.view.window.bounds) - 80.0;
