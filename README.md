@@ -130,8 +130,7 @@ clang -target arm64-apple-ios12.0 -isysroot "$SDK" -fobjc-arc -O2 \
 
 ## 6. 怎么用
 
-1. 打开 App，点「从「文件」中选择 IPA…」，直接选你砸壳好的 `Minecraft.ipa`
-   （也可以先把 .ipa 放进「文件」App → 我的 iPhone/iPad → **去OreUI打包**（英文系统为 OreUI Patcher），再点右上角刷新）
+1. 打开 App，点「从「文件」选择 IPA」，直接选你砸壳好的 `Minecraft.ipa`
 2. 选「处理模式」：
    - **仅去 OreUI**：只改 8 字节，产物 `*_No_oreui.ipa`
    - **去 OreUI + 注入**：额外注入 3 个 dylib，产物 `*_No_oreui_all.ipa`。

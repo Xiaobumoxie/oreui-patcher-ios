@@ -119,12 +119,11 @@
 "原包名" = "Original";
 "还没有 IPA，点上面的区域选一个吧。" = "No IPA yet — tap the area above to pick one.";
 "暂无日志" = "No log yet";
-"还没有找到 IPA。\n用「文件」App 把 .ipa 放到本应用的文件夹里。" = "No IPA found yet.\nUse the Files app to put an .ipa into this app's folder.";
 "开始处理…" = "Starting…";
 "%lu 条" = "%lu entries";
 "从其他 App 分享导入" = "Import from another app";
 "在「文件」App 里长按 .ipa → 点「分享」→ 在列表里选「去OreUI打包」。\n\n导入后会自动选中它，回到这里点「开始处理」就行。" = "In the Files app, touch and hold the .ipa → Share → choose “去OreUI打包” in the list.\n\nIt is imported and selected automatically — come back here and tap “Start”.";
-"也可以把 .ipa 放进「文件」里本应用的文件夹，或长按 IPA 分享到本应用" = "Or drop the .ipa into this app's folder in Files, or long-press the IPA and share it here";
+"也可以长按 IPA 分享到本应用" = "Or long-press the IPA and share it here";
 "去OreUI打包" = "OreUI Patcher";
 "分享" = "Share";
 "导入失败" = "Import failed";

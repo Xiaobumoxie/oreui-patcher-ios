@@ -2,6 +2,32 @@
 
 环境：iPad · iPadOS 17.2 · roothide（越狱）· clang 14.0.0 · iPhoneOS16.5 SDK · 全流程在 iPad 本机完成。
 
+## 1.9.7（build 70，已发布）
+
+修复导入区旧提示，并调整鸣谢、关于与分享导入帮助面板的布局。
+
+### 修复
+
+- **投放区旧提示（build 68）**：把「也可以把 .ipa 放进「文件」里本应用的文件夹，或长按 IPA 分享到本应用」改为「也可以长按 IPA 分享到本应用」。`LSSupportsOpeningDocumentsInPlace` 已为 `false`，Files 里的 App 文件夹导入早已不再使用；本次去掉残留文案，保留仍有效的长按分享导入提示。
+- **空列表提示（build 68）**：没有 IPA 时不再提示把 .ipa 放进 App 文件夹，统一显示「还没有 IPA，点上面的区域选一个吧。」。
+- **鸣谢 / 关于（build 69）**：鸣谢卡片底部的「本界面版由原…」小字移到「关于」面板末尾；「关于」标题和「完成」按钮放在同一行；iPad 上的关于面板使用 480pt 宽，并按内容高度自适应（内容过高时滚动），不再是一整块很高的空白面板。
+- **分享导入帮助（build 70）**：导入区 (i) 的「从其他 App 分享导入」从系统 `UIAlertController` 改为与「关于」一致的自定义面板；标题与「完成」按钮同一行、正文可滚动，iPad 上 480pt 宽并按内容高度自适应。
+- **词条**：删除 2 条旧词条（旧投放区提示、旧空列表提示），新增 1 条分享提示；5 种语言各 195 条。
+- **文档**：README 删除「把 .ipa 放进「文件」App → 我的 iPhone/iPad → 去OreUI打包」的旧步骤说明。
+- `Info.plist` 升到 1.9.7 (70)，build 69 的测试包已被 build 70 取代。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| 编译 | iPad 本机 `sh build.sh`，clang 14.0.0，0 warning；IPA 内 `Info.plist` 为 1.9.7 (70) |
+| 界面 | `snapshot` 离屏渲染 `preview/test197_main.png`、`preview/test197_main_en.png`、`preview/test197_empty.png`：投放区只显示「从「文件」选择 IPA」和「也可以长按 IPA 分享到本应用」，无旧 App 文件夹提示；无 IPA 时显示新空列表提示 |
+| 关于面板 | `OP_ABOUT` 离屏渲染 `preview/test197_about_snapshot.png`：标题与「完成」同行，原鸣谢小字在面板末尾，iPad 面板为 480pt 宽并按内容高度自适应 |
+| 鸣谢卡片 | 高窗口快照 `preview/test197_credits.png`：底部小字已移除，卡片以「关于本工具」结束 |
+| 分享帮助 | `OP_HELP` 离屏渲染 `preview/test197_help.png`、`preview/test197_help_en.png`：标题与「完成」同行，正文完整显示，iPad 面板按内容高度收紧 |
+| 词条 | 5 种语言各 195 条；missing-cjk 0、unused 0；未发现占位符不一致 |
+| 分享导入 | `CFBundleDocumentTypes` 和从系统分享导入的链路保持不变；仅把 (i) 帮助面板从系统 Alert 改为自定义 sheet |
+
 ## 1.9.6（build 67，已发布）
 
 只修一个问题：处理中「预计剩余」时间在进度推进时不肯下降。

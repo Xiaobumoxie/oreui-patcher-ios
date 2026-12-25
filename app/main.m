@@ -1716,7 +1716,7 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
     _titleLabel = OPLabel(@"从「文件」选择 IPA", OPFont(UIFontTextStyleSubheadline, UIFontWeightSemibold),
                           OPAccentColor());
     _titleLabel.textAlignment = NSTextAlignmentCenter;
-    _hintLabel = OPLabel(@"也可以把 .ipa 放进「文件」里本应用的文件夹，或长按 IPA 分享到本应用", OPFont(UIFontTextStyleCaption1, UIFontWeightRegular),
+    _hintLabel = OPLabel(@"也可以长按 IPA 分享到本应用", OPFont(UIFontTextStyleCaption1, UIFontWeightRegular),
                          OPSecondaryLabelColor());
     _hintLabel.textAlignment = NSTextAlignmentCenter;
     self.isAccessibilityElement = YES;
@@ -1778,6 +1778,9 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
 
 @interface OPAboutSheet : UIViewController
 @property (nonatomic, copy) NSString *versionText;
+@property (nonatomic, strong) UIStackView *contentStack;
+@property (nonatomic, strong) UIStackView *headerStack;
+@property (nonatomic, strong) UILabel *subLabel;
 @end
 
 @implementation OPAboutSheet
@@ -1803,6 +1806,10 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
     UILabel *title = OPLabel(T(@"关于"), OPFont(UIFontTextStyleTitle2, UIFontWeightBold), OPLabelColor());
     UILabel *sub = OPLabel([NSString stringWithFormat:@"%@ %@", T(@"版本"), self.versionText ?: @"?"],
                            OPFont(UIFontTextStyleFootnote, UIFontWeightRegular), OPSecondaryLabelColor());
+    self.subLabel = sub;
+
+    UILabel *note = OPLabel(@"本界面版由原「Minecraft iOS IPA Ore UI 自动处理工具 1.0.1」重制而来，打补丁思路与三个 dylib 均来自原作者。感谢以上人员对本项目的贡献与支持。",
+                            OPFont(UIFontTextStyleCaption1, UIFontWeightRegular), OPSecondaryLabelColor());
 
     UIStackView *content = [[UIStackView alloc] initWithArrangedSubviews:@[
         OPLabel(T(@"把你砸壳的 Minecraft IPA 打上「去掉 Ore UI」补丁，再重新打包。"),
@@ -1816,12 +1823,15 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
         [self sectionTitle:T(@"注意")],
         [self bullet:T(@"• 注入模式会额外放入 3 个 dylib（HyniSign 已实测可在未越狱设备登录 Xbox），重签时要连它们一起签")],
         [self bullet:T(@"• 支持网易版 Minecraft（已实测；封号后果自负）")],
+        note,
     ]];
     content.axis = UILayoutConstraintAxisVertical;
     content.spacing = 10.0;
     [content setCustomSpacing:6.0 afterView:content.arrangedSubviews[0]];
     [content setCustomSpacing:16.0 afterView:content.arrangedSubviews[3]];
     [content setCustomSpacing:16.0 afterView:content.arrangedSubviews[6]];
+    [content setCustomSpacing:16.0 afterView:content.arrangedSubviews[9]];
+    self.contentStack = content;
 
     UIScrollView *scroll = [[UIScrollView alloc] init];
     scroll.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1847,12 +1857,23 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
     done.translatesAutoresizingMaskIntoConstraints = NO;
     done.contentEdgeInsets = UIEdgeInsetsMake(12, 16, 12, 16);
     [done.heightAnchor constraintGreaterThanOrEqualToConstant:48.0].active = YES;
+    done.titleLabel.numberOfLines = 1;
+    [done setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [done setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
 
-    UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:@[title, sub, scroll, done]];
+    [title setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [title setContentCompressionResistancePriority:UILayoutPriorityDefaultHigh forAxis:UILayoutConstraintAxisHorizontal];
+    UIStackView *header = [[UIStackView alloc] initWithArrangedSubviews:@[title, done]];
+    header.axis = UILayoutConstraintAxisHorizontal;
+    header.alignment = UIStackViewAlignmentCenter;
+    header.spacing = 12.0;
+    self.headerStack = header;
+
+    UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:@[header, sub, scroll]];
     box.axis = UILayoutConstraintAxisVertical;
     box.spacing = 12.0;
     box.translatesAutoresizingMaskIntoConstraints = NO;
-    [box setCustomSpacing:2.0 afterView:title];
+    [box setCustomSpacing:2.0 afterView:header];
     [box setCustomSpacing:14.0 afterView:sub];
     [self.view addSubview:box];
 
@@ -1864,6 +1885,142 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
         [box.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-16],
         [scroll.heightAnchor constraintGreaterThanOrEqualToConstant:120],
     ]];
+}
+
+- (void)viewWillLayoutSubviews
+{
+    [super viewWillLayoutSubviews];
+    if (self.traitCollection.userInterfaceIdiom != UIUserInterfaceIdiomPad) return;
+
+    CGFloat width = 480.0;
+    if (self.view.window) {
+        width = MIN(width, CGRectGetWidth(self.view.window.bounds) - 40.0);
+    }
+    if (width < 320.0) width = 320.0;
+    const CGFloat contentWidth = width - 40.0;
+    CGSize headerFit = [self.headerStack systemLayoutSizeFittingSize:CGSizeMake(contentWidth, UILayoutFittingCompressedSize.height)
+                                        withHorizontalFittingPriority:UILayoutPriorityRequired
+                                              verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
+    CGSize subFit = [self.subLabel sizeThatFits:CGSizeMake(contentWidth, CGFLOAT_MAX)];
+    CGSize contentFit = [self.contentStack systemLayoutSizeFittingSize:CGSizeMake(contentWidth, UILayoutFittingCompressedSize.height)
+                                          withHorizontalFittingPriority:UILayoutPriorityRequired
+                                                verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
+    CGFloat height = 20.0 + headerFit.height + 2.0 + subFit.height + 14.0
+        + MAX(contentFit.height, 120.0) + 16.0;
+    if (@available(iOS 11.0, *)) {
+        if (self.view.window) {
+            CGFloat maxHeight = CGRectGetHeight(self.view.window.bounds) - 80.0;
+            if (maxHeight > 300.0) height = MIN(height, maxHeight);
+        }
+    }
+    self.preferredContentSize = CGSizeMake(width, height);
+}
+
+- (void)doneTapped
+{
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+@end
+
+@interface OPShareImportSheet : UIViewController
+@property (nonatomic, strong) UIStackView *contentStack;
+@property (nonatomic, strong) UIStackView *headerStack;
+@end
+
+@implementation OPShareImportSheet
+
+- (void)viewDidLoad
+{
+    [super viewDidLoad];
+    self.view.backgroundColor = OPCardBG();
+
+    UILabel *title = OPLabel(T(@"从其他 App 分享导入"),
+                             OPFont(UIFontTextStyleTitle2, UIFontWeightBold), OPLabelColor());
+
+    UIButton *done = [[OPMultilineButton alloc] initWithFrame:CGRectZero];
+    [done setTitle:T(@"完成") forState:UIControlStateNormal];
+    [done setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    done.titleLabel.font = OPFont(UIFontTextStyleHeadline, UIFontWeightSemibold);
+    OPConfigureButtonTitle(done);
+    done.titleLabel.numberOfLines = 1;
+    done.backgroundColor = OPAccentColor();
+    done.layer.cornerRadius = 12.0;
+    done.clipsToBounds = YES;
+    [done addTarget:self action:@selector(doneTapped) forControlEvents:UIControlEventTouchUpInside];
+    done.translatesAutoresizingMaskIntoConstraints = NO;
+    done.contentEdgeInsets = UIEdgeInsetsMake(12, 16, 12, 16);
+    [done.heightAnchor constraintGreaterThanOrEqualToConstant:48.0].active = YES;
+    [done setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [done setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+
+    [title setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [title setContentCompressionResistancePriority:UILayoutPriorityDefaultHigh forAxis:UILayoutConstraintAxisHorizontal];
+    UIStackView *header = [[UIStackView alloc] initWithArrangedSubviews:@[title, done]];
+    header.axis = UILayoutConstraintAxisHorizontal;
+    header.alignment = UIStackViewAlignmentCenter;
+    header.spacing = 12.0;
+    self.headerStack = header;
+
+    UILabel *message = OPLabel(@"在「文件」App 里长按 .ipa → 点「分享」→ 在列表里选「去OreUI打包」。\n\n导入后会自动选中它，回到这里点「开始处理」就行。",
+                                OPFont(UIFontTextStyleSubheadline, UIFontWeightRegular), OPLabelColor());
+    UIStackView *content = [[UIStackView alloc] initWithArrangedSubviews:@[message]];
+    content.axis = UILayoutConstraintAxisVertical;
+    content.spacing = 10.0;
+    self.contentStack = content;
+
+    UIScrollView *scroll = [[UIScrollView alloc] init];
+    scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    [scroll addSubview:content];
+    content.translatesAutoresizingMaskIntoConstraints = NO;
+    [NSLayoutConstraint activateConstraints:@[
+        [content.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor],
+        [content.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor],
+        [content.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor],
+        [content.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor],
+        [content.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor],
+    ]];
+
+    UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:@[header, scroll]];
+    box.axis = UILayoutConstraintAxisVertical;
+    box.spacing = 12.0;
+    box.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:box];
+
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [box.topAnchor constraintEqualToAnchor:safe.topAnchor constant:20],
+        [box.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20],
+        [box.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20],
+        [box.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-16],
+        [scroll.heightAnchor constraintGreaterThanOrEqualToConstant:60],
+    ]];
+}
+
+- (void)viewWillLayoutSubviews
+{
+    [super viewWillLayoutSubviews];
+    if (self.traitCollection.userInterfaceIdiom != UIUserInterfaceIdiomPad) return;
+
+    CGFloat width = 480.0;
+    if (self.view.window) {
+        width = MIN(width, CGRectGetWidth(self.view.window.bounds) - 40.0);
+    }
+    if (width < 320.0) width = 320.0;
+    const CGFloat contentWidth = width - 40.0;
+    CGSize headerFit = [self.headerStack systemLayoutSizeFittingSize:CGSizeMake(contentWidth, UILayoutFittingCompressedSize.height)
+                                        withHorizontalFittingPriority:UILayoutPriorityRequired
+                                              verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
+    CGSize contentFit = [self.contentStack systemLayoutSizeFittingSize:CGSizeMake(contentWidth, UILayoutFittingCompressedSize.height)
+                                          withHorizontalFittingPriority:UILayoutPriorityRequired
+                                                verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
+    CGFloat height = 20.0 + headerFit.height + 12.0 + MAX(contentFit.height, 60.0) + 16.0;
+    if (@available(iOS 11.0, *)) {
+        if (self.view.window) {
+            CGFloat maxHeight = CGRectGetHeight(self.view.window.bounds) - 80.0;
+            if (maxHeight > 300.0) height = MIN(height, maxHeight);
+        }
+    }
+    self.preferredContentSize = CGSizeMake(width, height);
 }
 
 - (void)doneTapped
@@ -3326,7 +3483,7 @@ didFinishDownloadingToURL:(NSURL *)location
     [self.rows removeAllObjects];
 
     if (ipas.count == 0) {
-        self.emptyLabel = OPLabel(@"还没有找到 IPA。\n用「文件」App 把 .ipa 放到本应用的文件夹里。",
+        self.emptyLabel = OPLabel(@"还没有 IPA，点上面的区域选一个吧。",
                                   OPFont(UIFontTextStyleSubheadline, UIFontWeightRegular), OPSecondaryLabelColor());
         [self.fileList addArrangedSubview:self.emptyLabel];
         self.selectedPath = nil;
@@ -4477,12 +4634,9 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
 
 - (void)showShareImportHelp
 {
-    NSString *msg = T(@"在「文件」App 里长按 .ipa → 点「分享」→ 在列表里选「去OreUI打包」。\n\n导入后会自动选中它，回到这里点「开始处理」就行。");
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:T(@"从其他 App 分享导入")
-                                                              message:msg
-                                                       preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:T(@"好") style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:a animated:YES completion:nil];
+    OPShareImportSheet *sheet = [[OPShareImportSheet alloc] init];
+    sheet.modalPresentationStyle = UIModalPresentationFormSheet;
+    [self presentViewController:sheet animated:YES completion:nil];
 }
 
 - (void)openRepo
@@ -4789,18 +4943,14 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
 
     OPLinkRow *about = [self creditsRow:@"关于本工具" url:nil action:@selector(showAbout)];
 
-    UILabel *note = OPLabel(@"本界面版由原「Minecraft iOS IPA Ore UI 自动处理工具 1.0.1」重制而来，打补丁思路与三个 dylib 均来自原作者。感谢以上人员对本项目的贡献与支持。",
-                            OPFont(UIFontTextStyleCaption1, UIFontWeightRegular), OPSecondaryLabelColor());
-
     UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:
                         @[head, info, [self hairline], self.creditsToggleRow,
-                          self.creditsLinksBox, [self hairline], about, note]];
+                          self.creditsLinksBox, [self hairline], about]];
     box.axis = UILayoutConstraintAxisVertical;
     box.spacing = 0.0;
     [box setCustomSpacing:12.0 afterView:head];
     [box setCustomSpacing:12.0 afterView:info];
     [box setCustomSpacing:0.0 afterView:self.creditsLinksBox];
-    [box setCustomSpacing:12.0 afterView:about];
     return OPCard(box);
 }
 
@@ -5752,12 +5902,35 @@ static int runSnapshot(int argc, char *argv[])
     [nav.view layoutIfNeeded];
     if (getenv("OP_ABOUT")) {
         OPAboutSheet *sheet = [[OPAboutSheet alloc] init];
-        sheet.versionText = @"1.9.2 (50)";
+        NSDictionary *info = [[NSBundle mainBundle] infoDictionary];
+        sheet.versionText = [NSString stringWithFormat:@"%@ (%@)",
+                             info[@"CFBundleShortVersionString"] ?: @"?",
+                             info[@"CFBundleVersion"] ?: @"?"];
         [nav addChildViewController:sheet];
         sheet.view.frame = CGRectMake(w * 0.18, h * 0.08, w * 0.64, h * 0.84);
         [nav.view addSubview:sheet.view];
         [sheet didMoveToParentViewController:nav];
         [sheet.view layoutIfNeeded];
+        CGSize pref = sheet.preferredContentSize;
+        if (pref.width > 0.0 && pref.height > 0.0) {
+            sheet.view.frame = CGRectMake((w - pref.width) / 2.0, (h - pref.height) / 2.0,
+                                          pref.width, pref.height);
+            [sheet.view layoutIfNeeded];
+        }
+    }
+    if (getenv("OP_HELP")) {
+        OPShareImportSheet *sheet = [[OPShareImportSheet alloc] init];
+        [nav addChildViewController:sheet];
+        sheet.view.frame = CGRectMake(w * 0.18, h * 0.08, w * 0.64, h * 0.84);
+        [nav.view addSubview:sheet.view];
+        [sheet didMoveToParentViewController:nav];
+        [sheet.view layoutIfNeeded];
+        CGSize pref = sheet.preferredContentSize;
+        if (pref.width > 0.0 && pref.height > 0.0) {
+            sheet.view.frame = CGRectMake((w - pref.width) / 2.0, (h - pref.height) / 2.0,
+                                          pref.width, pref.height);
+            [sheet.view layoutIfNeeded];
+        }
     }
     if (getenv("OP_ROWMENU") && vc.rows.count > 0) {
         [vc presentRowMenuForPath:vc.files[0] row:vc.rows[0]];
