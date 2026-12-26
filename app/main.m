@@ -6,6 +6,7 @@
 #import <ImageIO/ImageIO.h>
 #import <Foundation/Foundation.h>
 #import <CoreFoundation/CoreFoundation.h>
+#import <CommonCrypto/CommonDigest.h>
 #if __IPHONE_OS_VERSION_MAX_ALLOWED >= 140000
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #endif
@@ -504,7 +505,11 @@ static BOOL OPInstalledThroughTrollStore(void)
 }
 
 /* 下载更新包后做基本校验：是 IPA、包含 Info.plist、版本与远端 tag 一致。 */
-static NSString *OPValidateUpdateIPA(NSString *path, NSString *expectedVersion)
+static NSString *OPNormalizeSHA256(NSString *digest);
+static NSString *OPSHA256File(NSString *path);
+
+static NSString *OPValidateUpdateIPA(NSString *path, NSString *expectedVersion,
+                                     NSString *expectedSHA256)
 {
     char err[512] = {0};
     zip_reader zr;
@@ -545,6 +550,13 @@ static NSString *OPValidateUpdateIPA(NSString *path, NSString *expectedVersion)
     if ([want hasPrefix:@"v"] || [want hasPrefix:@"V"]) want = [want substringFromIndex:1];
     if (want.length && (![ver isKindOfClass:[NSString class]] || ![ver isEqualToString:want])) {
         return OPF(@"更新包版本不对：%@（需要 %@）", ver ?: @"?", want);
+    }
+    NSString *normalized = OPNormalizeSHA256(expectedSHA256);
+    if (normalized.length) {
+        NSString *actual = OPSHA256File(path);
+        if (actual.length == 0 || ![actual isEqualToString:normalized]) {
+            return T(@"更新包 SHA-256 校验失败（文件可能不完整或来源不正确）");
+        }
     }
     return nil;
 }
@@ -593,16 +605,19 @@ static const NSInteger OPInjectModeIndex = 1;
 @property (nonatomic, assign) float zipProgressEnd;
 @property (nonatomic, assign) float zipProgressLast;
 @property (nonatomic, copy) NSString *zipProgressStatus;
+@property (nonatomic, assign) int compressionLevel;
 - (NSString *)patchIPA:(NSString *)srcPath dylibs:(NSArray<NSString *> *)dylibPaths
                 bundleID:(NSString *)newBundleID error:(NSString **)errorOut;
 - (NSDictionary *)inspectIPA:(NSString *)srcPath error:(NSString **)errorOut;
 - (void)zipProgress:(uint64_t)done total:(uint64_t)total;
 @end
 
-static void OPZipProgressCallback(void *ctx, uint64_t done, uint64_t total)
+static int OPZipProgressCallback(void *ctx, uint64_t done, uint64_t total)
 {
+    if (OPCancelRequested()) return 1;
     OPEngine *eng = (__bridge OPEngine *)ctx;
     [eng zipProgress:done total:total];
+    return 0;
 }
 
 @implementation OPEngine
@@ -816,6 +831,8 @@ static void OPZipProgressCallback(void *ctx, uint64_t done, uint64_t total)
     if (zip_extract_ex(&zr, (size_t)binIdx, self.workBinary.fileSystemRepresentation,
                        OPZipProgressCallback, (__bridge void *)self, err, sizeof(err)) != 0) {
         self.zipProgressStatus = nil;
+        if ([self abortIfCancelledWithReader:&zr writer:&zw writerOpen:NO
+                                  tempOutput:nil errorOut:errorOut]) return nil;
         zip_close(&zr);
         return [self fail:OPF(@"解开主程序失败：%s", err) error:errorOut];
     }
@@ -855,12 +872,12 @@ static void OPZipProgressCallback(void *ctx, uint64_t done, uint64_t total)
               (unsigned long long)cand.off, cand.score)];
     [self logLine:OPF(@"特征：%s", cand.why)];
 
-    if (mo_locate_and_patch(&mo, &cand, err, sizeof(err)) != 0) {
-        OPDebugErr(@"写补丁失败：%s", err);
+    if (cand.off + 8 > mo.len) {
         mo_close(&mo, mfd);
         zip_close(&zr);
-        return [self fail:OPF(@"写入补丁失败：%s", err) error:errorOut];
+        return [self fail:OPF(@"写入补丁失败：%s", "offset out of range") error:errorOut];
     }
+    memcpy((void *)(mo.mm + cand.off), kPatchBytes, 8);
     OPDebugEng(@"补丁已写入 8 字节 @0x%08llX", (unsigned long long)cand.off);
     mo_close(&mo, mfd);
     if ([self abortIfCancelledWithReader:&zr writer:&zw writerOpen:NO
@@ -920,6 +937,10 @@ static void OPZipProgressCallback(void *ctx, uint64_t done, uint64_t total)
         return [self fail:OPF(@"无法创建输出文件：%s", err) error:errorOut];
     }
     writerOpen = YES;
+    zw_set_compression(&zw, self.compressionLevel);
+    size_t cdReserve = 0;
+    for (size_t i = 0; i < zr.n; i++) cdReserve += 46 + strlen(zr.ents[i].name) + 32;
+    zw_reserve_central(&zw, cdReserve);
 
     /* 5. rewrite every entry, replacing the binary */
     size_t total = zr.n;
@@ -962,6 +983,8 @@ static void OPZipProgressCallback(void *ctx, uint64_t done, uint64_t total)
             rc = zw_copy_entry(&zw, &zr, i, err, sizeof(err));
         }
         if (rc != 0) {
+            if ([self abortIfCancelledWithReader:&zr writer:&zw writerOpen:writerOpen
+                                      tempOutput:tmpOutPath errorOut:errorOut]) return nil;
             zw_abort(&zw);
             writerOpen = NO;
             zip_close(&zr);
@@ -2018,6 +2041,208 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
 }
 @end
 
+@interface OPChoiceItem : NSObject
+@property (nonatomic, copy) NSString *title;
+@property (nonatomic, assign) BOOL selected;
+@property (nonatomic, assign) BOOL destructive;
+@property (nonatomic, copy) void (^action)(void);
+@end
+
+@implementation OPChoiceItem
+@end
+
+@interface OPChoiceRow : UIControl
+@property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) UILabel *checkLabel;
+@end
+
+@implementation OPChoiceRow
+
+- (instancetype)initWithItem:(OPChoiceItem *)item
+{
+    self = [super initWithFrame:CGRectZero];
+    if (!self) return nil;
+    self.translatesAutoresizingMaskIntoConstraints = NO;
+
+    _titleLabel = OPLabel(item.title, OPFont(UIFontTextStyleBody, UIFontWeightRegular),
+                          item.destructive ? OPRedColor() : OPAccentColor());
+    _titleLabel.numberOfLines = 0;
+    _checkLabel = OPLabel(item.selected ? @"✓" : @"",
+                          OPFont(UIFontTextStyleBody, UIFontWeightSemibold), OPAccentColor());
+    _checkLabel.textAlignment = NSTextAlignmentRight;
+    _checkLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [_checkLabel setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+
+    [self addSubview:_titleLabel];
+    [self addSubview:_checkLabel];
+    [NSLayoutConstraint activateConstraints:@[
+        [_titleLabel.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
+        [_titleLabel.topAnchor constraintEqualToAnchor:self.topAnchor constant:14.0],
+        [_titleLabel.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-14.0],
+        [_titleLabel.trailingAnchor constraintLessThanOrEqualToAnchor:_checkLabel.leadingAnchor constant:-12.0],
+        [_checkLabel.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
+        [_checkLabel.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+        [self.heightAnchor constraintGreaterThanOrEqualToConstant:48.0],
+    ]];
+    self.isAccessibilityElement = YES;
+    self.accessibilityTraits = UIAccessibilityTraitButton |
+        (item.selected ? UIAccessibilityTraitSelected : 0);
+    self.accessibilityLabel = item.title;
+    return self;
+}
+
+- (void)setHighlighted:(BOOL)highlighted
+{
+    [super setHighlighted:highlighted];
+    self.alpha = highlighted ? 0.5 : 1.0;
+}
+@end
+
+@interface OPChoiceSheet : UIViewController
+@property (nonatomic, copy) NSString *sheetTitle;
+@property (nonatomic, copy) NSString *sheetMessage;
+@property (nonatomic, copy) NSArray<OPChoiceItem *> *items;
+@property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) UILabel *messageLabel;
+@property (nonatomic, strong) UIStackView *optionsStack;
+@property (nonatomic, strong) UIButton *cancelButton;
+@end
+
+@implementation OPChoiceSheet
+{
+    BOOL _closed;
+}
+
+- (UIView *)hairline
+{
+    UIView *v = [[UIView alloc] init];
+    v.translatesAutoresizingMaskIntoConstraints = NO;
+    v.backgroundColor = [UIColor colorWithWhite:0.5 alpha:0.20];
+    [v.heightAnchor constraintEqualToConstant:0.5].active = YES;
+    return v;
+}
+
+- (void)viewDidLoad
+{
+    [super viewDidLoad];
+    self.view.backgroundColor = OPGroupedBG();
+
+    UILabel *title = OPLabel(self.sheetTitle ?: @"",
+                             OPFont(UIFontTextStyleTitle2, UIFontWeightBold), OPLabelColor());
+    self.titleLabel = title;
+    UILabel *message = OPLabel(self.sheetMessage ?: @"",
+                               OPFont(UIFontTextStyleSubheadline, UIFontWeightRegular),
+                               OPSecondaryLabelColor());
+    self.messageLabel = message;
+
+    UIStackView *list = [[UIStackView alloc] init];
+    list.axis = UILayoutConstraintAxisVertical;
+    list.spacing = 0.0;
+    list.translatesAutoresizingMaskIntoConstraints = NO;
+    self.optionsStack = list;
+    for (NSUInteger i = 0; i < self.items.count; i++) {
+        OPChoiceItem *item = self.items[i];
+        OPChoiceRow *row = [[OPChoiceRow alloc] initWithItem:item];
+        row.tag = (NSInteger)i;
+        [row addTarget:self action:@selector(rowTapped:) forControlEvents:UIControlEventTouchUpInside];
+        if (i > 0) [list addArrangedSubview:[self hairline]];
+        [list addArrangedSubview:row];
+    }
+    UIView *card = OPCard(list);
+
+    UIScrollView *scroll = [[UIScrollView alloc] init];
+    scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    scroll.alwaysBounceVertical = YES;
+    [scroll addSubview:card];
+    [NSLayoutConstraint activateConstraints:@[
+        [card.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor],
+        [card.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor],
+        [card.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor],
+        [card.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor],
+        [card.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor],
+    ]];
+
+    UIButton *cancel = [[OPMultilineButton alloc] initWithFrame:CGRectZero];
+    [cancel setTitle:T(@"取消") forState:UIControlStateNormal];
+    [cancel setTitleColor:OPAccentColor() forState:UIControlStateNormal];
+    cancel.titleLabel.font = OPFont(UIFontTextStyleHeadline, UIFontWeightSemibold);
+    OPConfigureButtonTitle(cancel);
+    cancel.titleLabel.numberOfLines = 1;
+    cancel.backgroundColor = OPCardBG();
+    cancel.layer.cornerRadius = 14.0;
+    if (@available(iOS 13.0, *)) cancel.layer.cornerCurve = @"continuous";
+    [cancel addTarget:self action:@selector(cancelTapped) forControlEvents:UIControlEventTouchUpInside];
+    cancel.translatesAutoresizingMaskIntoConstraints = NO;
+    cancel.contentEdgeInsets = UIEdgeInsetsMake(12, 16, 12, 16);
+    [cancel.heightAnchor constraintGreaterThanOrEqualToConstant:48.0].active = YES;
+    self.cancelButton = cancel;
+
+    UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:@[title, message, scroll, cancel]];
+    box.axis = UILayoutConstraintAxisVertical;
+    box.spacing = 12.0;
+    box.translatesAutoresizingMaskIntoConstraints = NO;
+    [box setCustomSpacing:4.0 afterView:title];
+    [box setCustomSpacing:12.0 afterView:message];
+    [self.view addSubview:box];
+
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [box.topAnchor constraintEqualToAnchor:safe.topAnchor constant:20],
+        [box.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20],
+        [box.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20],
+        [box.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-16],
+        [scroll.heightAnchor constraintGreaterThanOrEqualToConstant:80],
+    ]];
+}
+
+- (void)viewWillLayoutSubviews
+{
+    [super viewWillLayoutSubviews];
+    if (self.traitCollection.userInterfaceIdiom != UIUserInterfaceIdiomPad) return;
+
+    CGFloat width = 480.0;
+    if (self.view.window) width = MIN(width, CGRectGetWidth(self.view.window.bounds) - 40.0);
+    if (width < 320.0) width = 320.0;
+    const CGFloat contentWidth = width - 40.0;
+    CGSize titleFit = [self.titleLabel sizeThatFits:CGSizeMake(contentWidth, CGFLOAT_MAX)];
+    CGSize messageFit = [self.messageLabel sizeThatFits:CGSizeMake(contentWidth, CGFLOAT_MAX)];
+    CGSize optionsFit = [self.optionsStack systemLayoutSizeFittingSize:CGSizeMake(contentWidth - 32.0, UILayoutFittingCompressedSize.height)
+                                              withHorizontalFittingPriority:UILayoutPriorityRequired
+                                                    verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
+    CGSize cancelFit = [self.cancelButton systemLayoutSizeFittingSize:CGSizeMake(contentWidth, UILayoutFittingCompressedSize.height)
+                                               withHorizontalFittingPriority:UILayoutPriorityRequired
+                                                     verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
+    CGFloat height = 20.0 + titleFit.height + 4.0 + messageFit.height + 12.0
+        + MAX(optionsFit.height + 32.0, 80.0) + 12.0 + cancelFit.height + 16.0;
+    if (@available(iOS 11.0, *)) {
+        if (self.view.window) {
+            CGFloat maxHeight = CGRectGetHeight(self.view.window.bounds) - 80.0;
+            if (maxHeight > 300.0) height = MIN(height, maxHeight);
+        }
+    }
+    self.preferredContentSize = CGSizeMake(width, height);
+}
+
+- (void)rowTapped:(OPChoiceRow *)row
+{
+    if (_closed) return;
+    if (row.tag < 0 || (NSUInteger)row.tag >= self.items.count) return;
+    _closed = YES;
+    OPChoiceItem *item = self.items[(NSUInteger)row.tag];
+    void (^action)(void) = item.action;
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (action) action();
+    }];
+}
+
+- (void)cancelTapped
+{
+    if (_closed) return;
+    _closed = YES;
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+@end
+
 @interface OPViewController : UIViewController <OPEngineDelegate, UIDocumentPickerDelegate>
 @end
 
@@ -2033,6 +2258,7 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
 @property (nonatomic, strong) UIButton *detectButton;
 @property (nonatomic, strong) OPDropZone *dropZone;
 @property (nonatomic, strong) OPSettingRow *bundleIDRow;
+@property (nonatomic, strong) OPSettingRow *compressionRow;
 @property (nonatomic, strong) UISegmentedControl *modeControl;
 @property (nonatomic, strong) UIStackView *modeContainer;
 @property (nonatomic, strong) UIStackView *modeButtons;
@@ -2089,7 +2315,8 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
 @property (nonatomic, strong) UILabel *debugHeadLabel;
 @property (nonatomic, strong) UILabel *creditsHeadLabel;
 @property (nonatomic, strong) UILabel *resourceHeadLabel;
-- (void)downloadedUpdate:(NSString *)path error:(NSError *)error version:(NSString *)version;
+- (void)downloadedUpdate:(NSString *)path error:(NSError *)error version:(NSString *)version
+                  digest:(NSString *)digest;
 @property (nonatomic, strong) UIView *debugCard;
 @property (nonatomic, strong) UIView *creditsCard;
 @property (nonatomic, strong) UIView *resourceCard;
@@ -2207,12 +2434,50 @@ static NSString *OPSafeFilenameComponent(NSString *input)
     return out;
 }
 
+static NSString *OPNormalizeSHA256(NSString *digest)
+{
+    if (![digest isKindOfClass:[NSString class]] || digest.length == 0) return nil;
+    NSString *s = digest.lowercaseString;
+    if ([s hasPrefix:@"sha256:"]) s = [s substringFromIndex:7];
+    if (s.length != 64) return nil;
+    NSCharacterSet *nonHex = [[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"] invertedSet];
+    if ([s rangeOfCharacterFromSet:nonHex].location != NSNotFound) return nil;
+    return s;
+}
+
+static NSString *OPSHA256File(NSString *path)
+{
+    FILE *f = fopen(path.fileSystemRepresentation, "rb");
+    if (!f) return nil;
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    uint8_t *buf = malloc(1u << 20);
+    if (!buf) { fclose(f); return nil; }
+    size_t got;
+    BOOL ok = YES;
+    while ((got = fread(buf, 1, 1u << 20, f)) > 0) {
+        CC_SHA256_Update(&ctx, buf, (CC_LONG)got);
+    }
+    if (ferror(f)) ok = NO;
+    free(buf);
+    fclose(f);
+    if (!ok) return nil;
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        [hex appendFormat:@"%02x", digest[i]];
+    }
+    return hex;
+}
+
 /* Parse the GitHub /releases/latest payload defensively. A malformed or
    rate-limited response must never crash an update check on app launch. */
 static BOOL OPParseLatestRelease(NSDictionary *json,
                                  NSString **tagOut,
                                  NSString **bodyOut,
-                                 NSString **downloadOut)
+                                 NSString **downloadOut,
+                                 NSString **digestOut)
 {
     if (![json isKindOfClass:[NSDictionary class]]) return NO;
     id tagObject = json[@"tag_name"];
@@ -2223,6 +2488,8 @@ static BOOL OPParseLatestRelease(NSDictionary *json,
 
     NSString *download = nil;
     NSString *firstName = nil;
+    NSString *digest = nil;
+    NSString *firstDigest = nil;
     id assetsObject = json[@"assets"];
     if ([assetsObject isKindOfClass:[NSArray class]]) {
         for (id object in (NSArray *)assetsObject) {
@@ -2239,17 +2506,20 @@ static BOOL OPParseLatestRelease(NSDictionary *json,
             NSString *scheme = parsed.scheme.lowercaseString;
             if (!parsed || parsed.host.length == 0 ||
                 (![scheme isEqualToString:@"https"] && ![scheme isEqualToString:@"http"])) continue;
-            if (firstName.length == 0) firstName = url;
+            NSString *candidateDigest = OPNormalizeSHA256(asset[@"digest"]);
+            if (firstName.length == 0) { firstName = url; firstDigest = candidateDigest; }
             if (shown.length && [name rangeOfString:shown options:NSCaseInsensitiveSearch].location != NSNotFound) {
                 download = url;
+                digest = candidateDigest;
                 break;
             }
         }
     }
-    if (download.length == 0) download = firstName;
+    if (download.length == 0) { download = firstName; digest = firstDigest; }
     if (tagOut) *tagOut = tag;
     if (bodyOut) *bodyOut = body;
     if (downloadOut) *downloadOut = download;
+    if (digestOut) *digestOut = digest;
     return YES;
 }
 
@@ -3127,6 +3397,11 @@ didFinishDownloadingToURL:(NSURL *)location
     [self.bundleIDRow addTarget:self action:@selector(bundleIDTapped)
                forControlEvents:UIControlEventTouchUpInside];
 
+    self.compressionRow = [[OPSettingRow alloc] initWithFrame:CGRectZero];
+    self.compressionRow.titleLabel.text = T(@"压缩");
+    [self.compressionRow addTarget:self action:@selector(compressionTapped)
+                  forControlEvents:UIControlEventTouchUpInside];
+
     self.startButton = [self filledButton:@"开始处理" action:@selector(startTapped)];
     self.detectButton = [self borderedButton:@"检测能否处理" action:@selector(detectTapped)];
 
@@ -3171,14 +3446,15 @@ didFinishDownloadingToURL:(NSURL *)location
 
     UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:
                         @[head, self.modeContainer, self.modeHint, self.bundleIDRow,
-                          self.startButton, self.detectButton, self.progress, self.statusLabel,
+                          self.compressionRow, self.startButton, self.detectButton, self.progress, self.statusLabel,
                           self.logHeader, self.logView]];
     box.axis = UILayoutConstraintAxisVertical;
     box.spacing = 12.0;
     [box setCustomSpacing:10.0 afterView:head];
     [box setCustomSpacing:8.0 afterView:self.modeContainer];
     [box setCustomSpacing:18.0 afterView:self.modeHint];   /* 用留白分组，不再用细线 */
-    [box setCustomSpacing:14.0 afterView:self.bundleIDRow];
+    [box setCustomSpacing:8.0 afterView:self.bundleIDRow];
+    [box setCustomSpacing:14.0 afterView:self.compressionRow];
     [box setCustomSpacing:8.0 afterView:self.startButton];
     [box setCustomSpacing:16.0 afterView:self.detectButton];
     [box setCustomSpacing:8.0 afterView:self.progress];
@@ -3187,6 +3463,7 @@ didFinishDownloadingToURL:(NSURL *)location
     [self updateModeStyleForContentSize];
     [self updateModeHint];
     [self updateBundleIDButton];
+    [self updateCompressionButton];
     return OPCard(box);
 }
 
@@ -3195,6 +3472,59 @@ didFinishDownloadingToURL:(NSURL *)location
     self.bundleIDRow.valueLabel.text = self.customBundleID.length
         ? self.customBundleID
         : T(@"原包名");
+}
+
+- (NSInteger)currentCompressionLevel
+{
+    NSInteger level = [[NSUserDefaults standardUserDefaults] integerForKey:@"OPCompressionLevel"];
+    return (level == 1 || level == 9) ? level : 6;
+}
+
+- (NSString *)compressionLevelTitle:(NSInteger)level
+{
+    if (level == 1) return T(@"快速");
+    if (level == 9) return T(@"更小");
+    return T(@"标准");
+}
+
+- (void)updateCompressionButton
+{
+    self.compressionRow.valueLabel.text = [self compressionLevelTitle:[self currentCompressionLevel]];
+}
+
+- (void)applyCompressionLevel:(NSInteger)level
+{
+    level = (level == 1 || level == 9) ? level : 6;
+    [[NSUserDefaults standardUserDefaults] setInteger:level forKey:@"OPCompressionLevel"];
+    [self updateCompressionButton];
+    OPDebug(@"压缩等级 -> %ld", (long)level);
+}
+
+- (OPChoiceSheet *)compressionSheet
+{
+    OPChoiceSheet *sheet = [[OPChoiceSheet alloc] init];
+    sheet.sheetTitle = T(@"压缩");
+    sheet.sheetMessage = T(@"快速：更快完成，产物会稍大。\n标准：速度和体积平衡。\n更小：产物更小，耗时更长。");
+    NSInteger current = [self currentCompressionLevel];
+    NSMutableArray<OPChoiceItem *> *items = [NSMutableArray array];
+    __weak typeof(self) weakSelf = self;
+    for (NSNumber *number in @[@1, @6, @9]) {
+        NSInteger level = number.integerValue;
+        OPChoiceItem *item = [[OPChoiceItem alloc] init];
+        item.title = [self compressionLevelTitle:level];
+        item.selected = (level == current);
+        item.action = ^{ [weakSelf applyCompressionLevel:level]; };
+        [items addObject:item];
+    }
+    sheet.items = items;
+    return sheet;
+}
+
+- (void)compressionTapped
+{
+    OPChoiceSheet *sheet = [self compressionSheet];
+    sheet.modalPresentationStyle = UIModalPresentationFormSheet;
+    [self presentViewController:sheet animated:YES completion:nil];
 }
 
 - (NSArray<NSString *> *)bundleIDHistory
@@ -3218,50 +3548,53 @@ didFinishDownloadingToURL:(NSURL *)location
     OPDebug(@"包名 -> %@", value.length ? value : @"(原包名)");
 }
 
-- (void)bundleIDTapped
+- (OPChoiceSheet *)bundleIDSheet
 {
-    NSArray<NSString *> *history = [self bundleIDHistory];
-    UIAlertController *sheet = [UIAlertController
-        alertControllerWithTitle:T(@"包名")
-                         message:T(@"换一个包名就能和原版 Minecraft 共存，常用的会记在这里")
-                  preferredStyle:UIAlertControllerStyleActionSheet];
-
+    OPChoiceSheet *sheet = [[OPChoiceSheet alloc] init];
+    sheet.sheetTitle = T(@"包名");
+    sheet.sheetMessage = T(@"换一个包名就能和原版 Minecraft 共存，常用的会记在这里");
+    NSMutableArray<OPChoiceItem *> *items = [NSMutableArray array];
     __weak typeof(self) weakSelf = self;
-    NSString *originalTitle = self.customBundleID.length ? T(@"使用原包名")
-                                                         : [T(@"使用原包名") stringByAppendingString:@"  ✓"];
-    [sheet addAction:[UIAlertAction actionWithTitle:originalTitle style:UIAlertActionStyleDefault
-                                          handler:^(UIAlertAction *action) {
-        [weakSelf applyBundleID:nil remember:NO];
-    }]];
 
+    OPChoiceItem *original = [[OPChoiceItem alloc] init];
+    original.title = T(@"使用原包名");
+    original.selected = self.customBundleID.length == 0;
+    original.action = ^{ [weakSelf applyBundleID:nil remember:NO]; };
+    [items addObject:original];
+
+    NSArray<NSString *> *history = [self bundleIDHistory];
     for (NSString *bid in history) {
-        BOOL current = [bid isEqualToString:self.customBundleID ?: @""];
-        NSString *title = current ? [bid stringByAppendingString:@"  ✓"] : bid;
-        [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault
-                                              handler:^(UIAlertAction *action) {
-            [weakSelf applyBundleID:bid remember:NO];
-        }]];
+        OPChoiceItem *item = [[OPChoiceItem alloc] init];
+        item.title = bid;
+        item.selected = [bid isEqualToString:self.customBundleID ?: @""];
+        item.action = ^{ [weakSelf applyBundleID:bid remember:NO]; };
+        [items addObject:item];
     }
 
-    [sheet addAction:[UIAlertAction actionWithTitle:T(@"自定义…") style:UIAlertActionStyleDefault
-                                          handler:^(UIAlertAction *action) {
-        [weakSelf editCustomBundleID];
-    }]];
+    OPChoiceItem *custom = [[OPChoiceItem alloc] init];
+    custom.title = T(@"自定义…");
+    custom.action = ^{ [weakSelf editCustomBundleID]; };
+    [items addObject:custom];
 
     if (history.count) {
-        [sheet addAction:[UIAlertAction actionWithTitle:T(@"清除常用包名")
-                                                  style:UIAlertActionStyleDestructive
-                                                handler:^(UIAlertAction *action) {
+        OPChoiceItem *clear = [[OPChoiceItem alloc] init];
+        clear.title = T(@"清除常用包名");
+        clear.destructive = YES;
+        clear.action = ^{
             [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"OPBundleIDHistory"];
             [weakSelf appendLog:T(@"已清除常用包名")];
-        }]];
+        };
+        [items addObject:clear];
     }
 
-    [sheet addAction:[UIAlertAction actionWithTitle:T(@"取消") style:UIAlertActionStyleCancel handler:nil]];
-    if (sheet.popoverPresentationController) {
-        sheet.popoverPresentationController.sourceView = self.bundleIDRow;
-        sheet.popoverPresentationController.sourceRect = self.bundleIDRow.bounds;
-    }
+    sheet.items = items;
+    return sheet;
+}
+
+- (void)bundleIDTapped
+{
+    OPChoiceSheet *sheet = [self bundleIDSheet];
+    sheet.modalPresentationStyle = UIModalPresentationFormSheet;
     [self presentViewController:sheet animated:YES completion:nil];
 }
 
@@ -3453,10 +3786,20 @@ didFinishDownloadingToURL:(NSURL *)location
         for (NSString *p in ipas) if ([self.selection containsObject:p]) [alive addObject:p];
         self.selection = [alive mutableCopy];
     }
+    /* 文件元数据只读一次，排序比较器里不再反复访问磁盘。 */
+    NSMutableDictionary<NSString *, NSDate *> *modDates = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSNumber *> *fileSizes = [NSMutableDictionary dictionary];
+    for (NSString *path in ipas) {
+        NSDictionary *attrs = [fm attributesOfItemAtPath:path error:NULL];
+        NSDate *date = attrs[NSFileModificationDate];
+        if (date) modDates[path] = date;
+        NSNumber *size = attrs[NSFileSize];
+        if (size) fileSizes[path] = size;
+    }
     [ipas sortUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
-        NSDictionary *da = [fm attributesOfItemAtPath:a error:NULL];
-        NSDictionary *db = [fm attributesOfItemAtPath:b error:NULL];
-        return [[db fileModificationDate] compare:[da fileModificationDate]];
+        NSDate *da = modDates[a] ?: [NSDate distantPast];
+        NSDate *db = modDates[b] ?: [NSDate distantPast];
+        return [db compare:da];
     }];
     if (self.demoFiles.count) {
         NSMutableArray *demo = [NSMutableArray array];
@@ -3480,8 +3823,7 @@ didFinishDownloadingToURL:(NSURL *)location
         for (NSString *path in ipas) {
             OPFileRow *row = [[OPFileRow alloc] initWithFrame:CGRectZero];
             row.titleLabel.text = path.lastPathComponent;
-            NSDictionary *attrs = [fm attributesOfItemAtPath:path error:NULL];
-            unsigned long long size = [attrs[NSFileSize] unsignedLongLongValue];
+            unsigned long long size = [fileSizes[path] unsignedLongLongValue];
             if (size == 0 && self.demoFiles.count) size = 734003200ULL + 12582912ULL * [self.files indexOfObject:path];
             BOOL isOut = [path.lastPathComponent containsString:@"_No_oreui"];
             NSString *sizeText = OPHumanSize(size);
@@ -4076,6 +4418,7 @@ didFinishDownloadingToURL:(NSURL *)location
 
     NSArray<NSString *> *dylibs = (self.modeControl.selectedSegmentIndex == OPInjectModeIndex) ? OPDylibPaths() : @[];
     NSString *bundleID = self.customBundleID;
+    NSInteger compressionLevel = [self currentCompressionLevel];
 
     self.busy = YES;
     self.batchRunning = YES;
@@ -4113,6 +4456,7 @@ didFinishDownloadingToURL:(NSURL *)location
             });
             OPEngine *eng = [[OPEngine alloc] init];
             eng.delegate = weakSelf;
+            eng.compressionLevel = (int)compressionLevel;
             NSString *err = nil;
             NSString *out = [eng patchIPA:path dylibs:dylibs bundleID:bundleID error:&err];
             if (eng.cancelled) { cancelled = YES; break; }
@@ -4297,9 +4641,11 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
     BOOL inject = (self.modeControl.selectedSegmentIndex == OPInjectModeIndex);
     NSArray<NSString *> *dylibs = inject ? OPDylibPaths() : @[];
     NSString *bundleID = self.customBundleID;
+    NSInteger compressionLevel = [self currentCompressionLevel];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         OPEngine *eng = [[OPEngine alloc] init];
         eng.delegate = self;
+        eng.compressionLevel = (int)compressionLevel;
         NSString *err = nil;
         if (inject && dylibs.count == 0) {
             [self appendLog:T(@"✗ App 内没有找到 dylib，无法注入")];
@@ -4653,18 +4999,20 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
         NSString *tag = nil;
         NSString *body = @"";
         NSString *download = nil;
-        if (!OPParseLatestRelease(json, &tag, &body, &download)) {
+        NSString *digest = nil;
+        if (!OPParseLatestRelease(json, &tag, &body, &download, &digest)) {
             OPDebugUI(@"更新检查返回的内容不完整");
             return;
         }
         OPDebugUI(@"远端最新 %@", tag);
         dispatch_async(dispatch_get_main_queue(), ^{
-            [weakSelf presentUpdateForVersion:tag body:body download:download];
+            [weakSelf presentUpdateForVersion:tag body:body download:download digest:digest];
         });
     }] resume];
 }
 
 - (void)presentUpdateForVersion:(NSString *)tag body:(NSString *)body download:(NSString *)download
+                          digest:(NSString *)digest
 {
     if (!tag.length) return;
     NSString *current = [[[NSBundle mainBundle] infoDictionary] objectForKey:@"CFBundleShortVersionString"] ?: @"0";
@@ -4700,7 +5048,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
     __weak typeof(self) weakSelf = self;
     sheet.onUpdate = ^{
         if (download.length) {
-            [weakSelf startUpdateDownload:download version:shown];
+            [weakSelf startUpdateDownload:download version:shown digest:digest];
         } else {
             NSString *url = [OP_REPO_URL stringByAppendingString:@"/releases/latest"];
             OPDebugUI(@"打开发布页 %@", url);
@@ -4716,7 +5064,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
     [self presentViewController:sheet animated:YES completion:nil];
 }
 
-- (void)startUpdateDownload:(NSString *)urlString version:(NSString *)version
+- (void)startUpdateDownload:(NSString *)urlString version:(NSString *)version digest:(NSString *)digest
 {
     if (urlString.length == 0 || self.busy) return;
     NSString *name = [urlString lastPathComponent];
@@ -4737,7 +5085,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
     if (@available(iOS 13.0, *)) sheet.modalInPresentation = YES;
     __weak typeof(self) weakSelf = self;
     sheet.onFinished = ^(NSString *path, NSError *error) {
-        [weakSelf downloadedUpdate:path error:error version:version];
+        [weakSelf downloadedUpdate:path error:error version:version digest:digest];
     };
     sheet.onCancel = ^{
         OPDebugUI(@"更新下载已取消");
@@ -4747,6 +5095,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
 }
 
 - (void)downloadedUpdate:(NSString *)path error:(NSError *)error version:(NSString *)version
+                  digest:(NSString *)digest
 {
     if (error || path.length == 0) {
         if (error.code == NSURLErrorCancelled) return;
@@ -4759,7 +5108,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
         [self presentError:msg title:T(@"下载失败")];
         return;
     }
-    NSString *verifyError = OPValidateUpdateIPA(path, version);
+    NSString *verifyError = OPValidateUpdateIPA(path, version, digest);
     if (verifyError.length) {
         [[NSFileManager defaultManager] removeItemAtPath:path error:NULL];
         [[NSFileManager defaultManager] removeItemAtPath:[path stringByAppendingString:@".version"] error:NULL];
@@ -5571,15 +5920,25 @@ static int runUpdateParseTest(void)
                          @"browser_download_url": @"https://example.com/OreUI-Patcher-1.9.5.ipa"}]},
         @{@"tag_name": @"v1.9.5",
           @"assets": @[@{@"name": @"OreUI-Patcher-1.9.5.ipa",
-                         @"browser_download_url": @"javascript:alert(1)"}]}
+                         @"browser_download_url": @"javascript:alert(1)"}]},
+        @{@"tag_name": @"v1.9.5",
+          @"assets": @[@{@"name": @"OreUI-Patcher-1.9.5.ipa",
+                         @"browser_download_url": @"https://example.com/OreUI-Patcher-1.9.5.ipa",
+                         @"digest": @"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]},
+        @{@"tag_name": @"v1.9.5",
+          @"assets": @[@{@"name": @"OreUI-Patcher-1.9.5.ipa",
+                         @"browser_download_url": @"https://example.com/OreUI-Patcher-1.9.5.ipa",
+                         @"digest": @"sha256:not-hex"}]}
     ];
     for (NSUInteger i = 0; i < cases.count; i++) {
         NSString *tag = nil;
         NSString *body = nil;
         NSString *download = nil;
-        BOOL ok = OPParseLatestRelease(cases[i], &tag, &body, &download);
-        printf("case %lu ok=%d tag=%s download=%s\n", (unsigned long)i, ok ? 1 : 0,
-               (tag ?: @"(nil)").UTF8String, (download ?: @"(none)").UTF8String);
+        NSString *digest = nil;
+        BOOL ok = OPParseLatestRelease(cases[i], &tag, &body, &download, &digest);
+        printf("case %lu ok=%d tag=%s download=%s digest=%s\n", (unsigned long)i, ok ? 1 : 0,
+               (tag ?: @"(nil)").UTF8String, (download ?: @"(none)").UTF8String,
+               (digest ?: @"(none)").UTF8String);
     }
     return 0;
 }
@@ -5623,7 +5982,9 @@ static int runDownloadTest(const char *urlString, const char *version)
         fprintf(stderr, "download failed: %s\n", (err.localizedDescription ?: @"unknown").UTF8String);
         return 1;
     }
-    NSString *verifyError = OPValidateUpdateIPA(saved, [NSString stringWithUTF8String:version]);
+    const char *shaEnv = getenv("OP_UPDATE_SHA256");
+    NSString *expectedSHA = (shaEnv && *shaEnv) ? [NSString stringWithUTF8String:shaEnv] : nil;
+    NSString *verifyError = OPValidateUpdateIPA(saved, [NSString stringWithUTF8String:version], expectedSHA);
     printf("downloaded=%s bytes=%llu verified=%d error=%s\n",
            saved.UTF8String,
            [[[NSFileManager defaultManager] attributesOfItemAtPath:saved error:NULL][NSFileSize] unsignedLongLongValue],
@@ -5642,7 +6003,9 @@ static int runUpdateFlowTest(const char *ipaPath, const char *version)
     [vc loadViewIfNeeded];
     [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.3]];
     NSString *path = [NSString stringWithUTF8String:ipaPath];
-    [vc downloadedUpdate:path error:nil version:[NSString stringWithUTF8String:version]];
+    const char *shaEnv = getenv("OP_UPDATE_SHA256");
+    NSString *expectedSHA = (shaEnv && *shaEnv) ? [NSString stringWithUTF8String:shaEnv] : nil;
+    [vc downloadedUpdate:path error:nil version:[NSString stringWithUTF8String:version] digest:expectedSHA];
     [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:1.2]];
     UIViewController *presented = vc.presentedViewController;
     printf("presented=%s trollstore=%d\n",
@@ -5884,7 +6247,7 @@ static int runSnapshot(int argc, char *argv[])
         NSString *u = [NSString stringWithUTF8String:getenv("OP_DOWNLOAD_URL")];
         NSString *v = getenv("OP_DOWNLOAD_VERSION")
             ? [NSString stringWithUTF8String:getenv("OP_DOWNLOAD_VERSION")] : @"";
-        [vc startUpdateDownload:u version:v];
+        [vc startUpdateDownload:u version:v digest:nil];
         [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:3.0]];
     }
     [nav.view setNeedsLayout];
@@ -5909,6 +6272,28 @@ static int runSnapshot(int argc, char *argv[])
     }
     if (getenv("OP_HELP")) {
         OPShareImportSheet *sheet = [[OPShareImportSheet alloc] init];
+        [nav addChildViewController:sheet];
+        sheet.view.frame = CGRectMake(w * 0.18, h * 0.08, w * 0.64, h * 0.84);
+        [nav.view addSubview:sheet.view];
+        [sheet didMoveToParentViewController:nav];
+        [sheet.view layoutIfNeeded];
+        CGSize pref = sheet.preferredContentSize;
+        if (pref.width > 0.0 && pref.height > 0.0) {
+            sheet.view.frame = CGRectMake((w - pref.width) / 2.0, (h - pref.height) / 2.0,
+                                          pref.width, pref.height);
+            [sheet.view layoutIfNeeded];
+        }
+    }
+    if (getenv("OP_CHOICE_SHEET")) {
+        BOOL bundle = strcmp(getenv("OP_CHOICE_SHEET"), "bundle") == 0;
+        if (bundle) {
+            const char *historyEnv = getenv("OP_CHOICE_HISTORY");
+            if (historyEnv && *historyEnv) {
+                NSArray *history = [[NSString stringWithUTF8String:historyEnv] componentsSeparatedByString:@","];
+                [[NSUserDefaults standardUserDefaults] setObject:history forKey:@"OPBundleIDHistory"];
+            }
+        }
+        OPChoiceSheet *sheet = bundle ? [vc bundleIDSheet] : [vc compressionSheet];
         [nav addChildViewController:sheet];
         sheet.view.frame = CGRectMake(w * 0.18, h * 0.08, w * 0.64, h * 0.84);
         [nav.view addSubview:sheet.view];
@@ -6031,6 +6416,16 @@ static int runCLI(const char *inPath, const char *outPath, int inject)
     OPCLIDelegate *del = [[OPCLIDelegate alloc] init];
     OPEngine *eng = [[OPEngine alloc] init];
     eng.delegate = del;
+    const char *levelEnv = getenv("OP_COMPRESSION_LEVEL");
+    if (levelEnv && *levelEnv) eng.compressionLevel = atoi(levelEnv);
+    const char *cancelEnv = getenv("OP_CANCEL_AFTER_MS");
+    if (cancelEnv && atoi(cancelEnv) > 0) {
+        int ms = atoi(cancelEnv);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)ms * NSEC_PER_MSEC),
+                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            OPCancelRequest();
+        });
+    }
     NSString *err = nil;
     NSArray<NSString *> *dylibs = inject ? OPDylibPaths() : @[];
     const char *bidEnv = getenv("OP_BUNDLE_ID");
@@ -6130,7 +6525,8 @@ int main(int argc, char *argv[])
                 NSString *tag = nil;
                 NSString *body = @"";
                 NSString *dl = nil;
-                if (!OPParseLatestRelease(j, &tag, &body, &dl)) {
+                NSString *digest = nil;
+                if (!OPParseLatestRelease(j, &tag, &body, &dl, &digest)) {
                     fprintf(stderr, "invalid release payload\n");
                     done = YES;
                     return;
@@ -6138,6 +6534,7 @@ int main(int argc, char *argv[])
                 printf("current=%s latest=%s newer=%d\n", cur.UTF8String, tag.UTF8String,
                        (int)OPVersionIsNewer(tag, cur));
                 printf("download=%s\n", dl.length ? dl.UTF8String : "(none)");
+                printf("digest=%s\n", digest.length ? digest.UTF8String : "(none)");
                 NSString *notes = OPPlainReleaseNotes(body);
                 printf("notes(%lu)=%.120s\n", (unsigned long)notes.length, notes.UTF8String);
                 done = YES;

@@ -117,6 +117,11 @@
 "从「文件」选择 IPA" = "Choose an IPA from Files";
 "这个版本没有写更新日志。" = "This release has no changelog.";
 "原包名" = "Original";
+"压缩" = "Compression";
+"标准" = "Standard";
+"快速" = "Fast";
+"更小" = "Smaller";
+"快速：更快完成，产物会稍大。\n标准：速度和体积平衡。\n更小：产物更小，耗时更长。" = "Fast: finishes sooner; the output is slightly larger.\nStandard: balanced speed and size.\nSmaller: the output is smaller but takes longer.";
 "还没有 IPA，点上面的区域选一个吧。" = "No IPA yet — tap the area above to pick one.";
 "暂无日志" = "No log yet";
 "开始处理…" = "Starting…";
@@ -183,6 +188,7 @@
 "请在巨魔设置里开启 URL Scheme，或改用签名软件安装。" = "Enable URL Scheme in TrollStore settings, or install with a signing tool instead.";
 "选择签名软件" = "Choose signing tool";
 "更新包版本不对：%@（需要 %@）" = "Wrong update version: %@ (expected %@)";
+"更新包 SHA-256 校验失败（文件可能不完整或来源不正确）" = "Update package SHA-256 verification failed (the file may be incomplete or from an unexpected source).";
 "找不到 getTechStackForScreen：%s" = "getTechStackForScreen not found: %s";
 "下载中… %d%%" = "Downloading… %d%%";
 "正在检测：%@" = "Checking: %@";

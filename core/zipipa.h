@@ -31,11 +31,13 @@ typedef struct {
     uint8_t *cd;
     size_t   cd_len, cd_cap;
     int      failed;
-    void (*progress)(void *ctx, uint64_t done, uint64_t total);
+    int  (*progress)(void *ctx, uint64_t done, uint64_t total);
     void *progress_ctx;
+    int   level;
+    uint8_t *copybuf;
 } zip_writer;
 
-typedef void (*zip_progress_fn)(void *ctx, uint64_t done, uint64_t total);
+typedef int (*zip_progress_fn)(void *ctx, uint64_t done, uint64_t total);
 
 int  zip_open(zip_reader *zr, const char *path, char *err, size_t errlen);
 void zip_close(zip_reader *zr);
@@ -63,5 +65,7 @@ int  zw_add_file(zip_writer *zw, const char *zipname, const char *srcpath, unsig
 int  zw_finish(zip_writer *zw, char *err, size_t errlen);
 void zw_abort(zip_writer *zw);
 void zw_set_progress(zip_writer *zw, zip_progress_fn progress, void *ctx);
+void zw_set_compression(zip_writer *zw, int level);
+void zw_reserve_central(zip_writer *zw, size_t capacity);
 
 #endif

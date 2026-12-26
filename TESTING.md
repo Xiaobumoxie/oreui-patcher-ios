@@ -2,6 +2,31 @@
 
 环境：iPad · iPadOS 17.2 · roothide（越狱）· clang 14.0.0 · iPhoneOS16.5 SDK · 全流程在 iPad 本机完成。
 
+## 1.9.9（build 73，已发布）
+
+保持原有界面布局，只做底层优化，并新增「压缩预设」和「更新包 SHA-256 校验」。
+
+### 优化与新增
+
+- **压缩预设**：处理页新增「压缩」设置，可选「快速 / 标准 / 更小」（zlib level 1 / 6 / 9）；单文件和批量处理都按点击瞬间的档位执行。ZIP 写入器从固定 `Z_DEFAULT_COMPRESSION` 改为可配置的压缩级别。
+- **包名 / 压缩选择面板**：把原来的系统 Action Sheet 换成自定义选择面板（标题、说明、选项卡片、右侧勾选、底部取消按钮）；包名面板保留原包名、历史包名、自定义、清除常用包名，压缩面板保留三档。
+- **文件列表元数据缓存**：`rescan` 开始时一次性读取每个 IPA 的大小和修改时间，排序比较器不再在每次比较时重复访问磁盘。
+- **ZIP 写入 I/O 优化**：复制 31,888 个条目时复用同一个 1 MB 缓冲，不再逐条 `malloc/free`；提前预留中央目录缓冲；输出文件设置 1 MB stdio 缓冲。
+- **Mach-O 定位加速**：处理流程去掉 `mo_locate` 后再次调用 `mo_locate_and_patch` 造成的第二次完整定位，命中后直接把补丁写入 mmap。
+- **取消响应**：解包和主程序重压的进度回调现在可以返回取消；处理中取消会在当前 1 MB 数据块后停止，不再等整个主程序压缩阶段完成，并清理 `.partial` 和临时文件。
+- **更新包 SHA-256**：解析 GitHub release asset 的 `digest`（`sha256:...`），下载后在校验 ZIP / `Info.plist` / 版本号之外再校验文件 SHA-256；没有摘要时沿用原有校验。新增 SHA-256 校验失败的提示和解析测试。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| 编译 | iPad 本机 `sh build.sh`，clang 14.0.0，0 warning；IPA 内 `Info.plist` 为 1.9.9 (73) |
+| 压缩预设 | 真实包 `Minecraft_1.26.71.01.ipa`（731,790,522 字节，主程序 317,467,536 字节）CLI 实测：快速(1) 13s / 731,591,468 字节；标准(6) 18s / 719,480,166 字节；更小(9) 21s / 719,233,034 字节；三次均 `OK` |
+| 取消 | `OP_CANCEL_AFTER_MS=8000` 处理同一大包，11s 时在 53% 的 Repacking 阶段停止（`FAILED: Cancelled`），没有留下输出或 `.partial` |
+| SHA 校验 | `updateparsetest` 的 digest 解析用例通过；`updatecheck` 从真实 GitHub 返回 v1.9.8 的摘要 `9a59115f...`；`downloadtest` 使用匹配摘要 `verified=1`，使用错误摘要 `verified=0` 并报 SHA-256 校验失败，无摘要时仍 `verified=1` |
+| 界面 | 原有布局基本不变（不做手机 UI 重做）；处理卡片新增「压缩」设置行；包名/压缩选择改为自定义面板，预览 `preview/test199_bundle.png`、`test199_bundle_phone.png`、`test199_compression.png`、`test199_compression_phone.png`、`test199_phone.png`、`test199_phone_en.png`、`test199_phone_full.png` |
+| 词条 | 5 种语言各 201 条；missing-cjk 0、unused 0；未发现占位符不一致 |
+
 ## 1.9.8（build 71，已发布）
 
 回退「关于」和「从其他 App 分享导入」面板里标题与「完成」按钮同一行的布局，恢复标题在上、底部整宽按钮。

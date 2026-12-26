@@ -230,6 +230,7 @@ int zip_extract_ex(zip_reader *zr, size_t idx, const char *outpath,
         fseeko(zr->f, (off_t)data_off, SEEK_SET);
         uint8_t *buf = malloc(IOBUF);
         uint64_t left = e->csize;
+        int cancelled = 0;
         if (!buf) { fclose(out); seterr(err, errlen, "out of memory"); return -1; }
         while (left) {
             size_t want = left > IOBUF ? IOBUF : (size_t)left;
@@ -237,9 +238,12 @@ int zip_extract_ex(zip_reader *zr, size_t idx, const char *outpath,
             if (got != want) break;
             if (fwrite(buf, 1, got, out) != got) break;
             left -= got;
-            if (progress) progress(progress_ctx, e->csize - left, e->csize);
+            if (progress && progress(progress_ctx, e->csize - left, e->csize)) {
+                cancelled = 1;
+                break;
+            }
         }
-        rc = left == 0 ? 0 : -1;
+        rc = cancelled ? -2 : (left == 0 ? 0 : -1);
         free(buf);
     } else if (e->method == 8) {
         z_stream zs;
@@ -257,7 +261,10 @@ int zip_extract_ex(zip_reader *zr, size_t idx, const char *outpath,
             size_t got = fread(ibuf, 1, want, zr->f);
             if (got == 0) { rc = -1; break; }
             left -= got;
-            if (progress) progress(progress_ctx, e->csize - left, e->csize);
+            if (progress && progress(progress_ctx, e->csize - left, e->csize)) {
+                rc = -2;
+                break;
+            }
             zs.next_in = ibuf;
             zs.avail_in = (uInt)got;
             do {
@@ -282,9 +289,9 @@ int zip_extract_ex(zip_reader *zr, size_t idx, const char *outpath,
     }
 
     if (rc == 0 && progress && e->csize > 0)
-        progress(progress_ctx, e->csize, e->csize);
+        (void)progress(progress_ctx, e->csize, e->csize);
     fclose(out);
-    if (rc != 0) { seterr(err, errlen, "extract failed"); remove(outpath); return -1; }
+    if (rc != 0) { seterr(err, errlen, rc == -2 ? "cancelled" : "extract failed"); remove(outpath); return -1; }
     return 0;
 }
 
@@ -375,8 +382,10 @@ static int cd_append(zip_writer *zw, const void *p, size_t n)
 int zw_open(zip_writer *zw, const char *path, char *err, size_t errlen)
 {
     memset(zw, 0, sizeof(*zw));
+    zw->level = 6;
     zw->f = fopen(path, "wb");
     if (!zw->f) { seterr(err, errlen, "cannot create output ipa"); return -1; }
+    (void)setvbuf(zw->f, NULL, _IOFBF, 1u << 20);
     return 0;
 }
 
@@ -384,6 +393,7 @@ void zw_abort(zip_writer *zw)
 {
     if (zw->f) fclose(zw->f);
     free(zw->cd);
+    free(zw->copybuf);
     memset(zw, 0, sizeof(*zw));
 }
 
@@ -392,6 +402,22 @@ void zw_set_progress(zip_writer *zw, zip_progress_fn progress, void *ctx)
     if (!zw) return;
     zw->progress = progress;
     zw->progress_ctx = ctx;
+}
+
+void zw_set_compression(zip_writer *zw, int level)
+{
+    if (!zw) return;
+    if (level < 1 || level > 9) level = 6;
+    zw->level = level;
+}
+
+void zw_reserve_central(zip_writer *zw, size_t capacity)
+{
+    if (!zw || capacity <= zw->cd_cap) return;
+    uint8_t *next = realloc(zw->cd, capacity);
+    if (!next) return;
+    zw->cd = next;
+    zw->cd_cap = capacity;
 }
 
 /* extra bytes without the zip64 (0x0001) field */
@@ -487,19 +513,21 @@ int zw_copy_entry(zip_writer *zw, zip_reader *zr, size_t idx, char *err, size_t 
     zw->pos += 30 + lnlen + clen;
 
     fseeko(zr->f, (off_t)data_off, SEEK_SET);
-    uint8_t *buf = malloc(IOBUF);
-    if (!buf) { free(lname); free(lextra); seterr(err, errlen, "out of memory"); return -1; }
+    if (!zw->copybuf) {
+        zw->copybuf = malloc(IOBUF);
+        if (!zw->copybuf) { free(lname); free(lextra); seterr(err, errlen, "out of memory"); return -1; }
+    }
+    uint8_t *buf = zw->copybuf;
     uint64_t left = e->csize;
     while (left) {
         size_t want = left > IOBUF ? IOBUF : (size_t)left;
         size_t got = fread(buf, 1, want, zr->f);
         if (got != want || wr_all(zw->f, buf, got) != 0) {
-            free(buf); free(lname); free(lextra); seterr(err, errlen, "copy failed"); return -1;
+            free(lname); free(lextra); seterr(err, errlen, "copy failed"); return -1;
         }
         zw->pos += got;
         left -= got;
     }
-    free(buf);
 
     int rc = append_central(zw, e, lho, e->crc, e->csize, e->usize, lname, lnlen, cleanbuf, clen);
     free(lname);
@@ -558,7 +586,7 @@ int zw_replace_entry(zip_writer *zw, zip_reader *zr, size_t idx, const char *src
 
     z_stream zs;
     memset(&zs, 0, sizeof(zs));
-    if (deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+    if (deflateInit2(&zs, zw->level, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
         fclose(src); free(lname); free(lextra); seterr(err, errlen, "deflate init failed"); return -1;
     }
     uint8_t *ibuf = malloc(IOBUF), *obuf = malloc(IOBUF);
@@ -576,7 +604,8 @@ int zw_replace_entry(zip_writer *zw, zip_reader *zr, size_t idx, const char *src
         if (got == 0) break;
         crc = crc32(crc, ibuf, (uInt)got);
         usize += got;
-        if (zw->progress && srcTotal) zw->progress(zw->progress_ctx, usize, srcTotal);
+        if (zw->progress && srcTotal &&
+            zw->progress(zw->progress_ctx, usize, srcTotal)) { rc = -2; break; }
         zs.next_in = ibuf;
         zs.avail_in = (uInt)got;
         while (zs.avail_in > 0) {
@@ -604,9 +633,9 @@ int zw_replace_entry(zip_writer *zw, zip_reader *zr, size_t idx, const char *src
     free(obuf);
     fclose(src);
     if (rc == 0 && zw->progress && srcTotal)
-        zw->progress(zw->progress_ctx, srcTotal, srcTotal);
+        (void)zw->progress(zw->progress_ctx, srcTotal, srcTotal);
 
-    if (rc != 0) { free(lname); free(lextra); seterr(err, errlen, "compress failed"); return -1; }
+    if (rc != 0) { free(lname); free(lextra); seterr(err, errlen, rc == -2 ? "cancelled" : "compress failed"); return -1; }
     if (usize >= 0xFFFFFFFFULL) { free(lname); free(lextra); seterr(err, errlen, "binary too large"); return -1; }
 
     uint32_t csize = (uint32_t)(zw->pos - data_start);
@@ -634,7 +663,7 @@ static int deflate_file_into(zip_writer *zw, FILE *src, uint8_t *hdr30,
 {
     z_stream zs;
     memset(&zs, 0, sizeof(zs));
-    if (deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+    if (deflateInit2(&zs, zw->level, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
         seterr(err, errlen, "deflate init failed");
         return -1;
     }
