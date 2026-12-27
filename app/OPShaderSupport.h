@@ -8,6 +8,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) NSString *shortVersion;
 @property (nonatomic, copy) NSString *buildVersion;
 @property (nonatomic, assign) uint64_t materialVersion;
+@property (nonatomic, assign) int materialFormatIteration;
 @property (nonatomic, assign) NSUInteger materialCount;
 @property (nonatomic, assign) BOOL renderDragon;
 @end
@@ -27,6 +28,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, assign) NSUInteger versionMismatchCount;
 @property (nonatomic, assign) NSUInteger encryptedMaterialCount;
 @property (nonatomic, assign) uint64_t targetMaterialVersion;
+@property (nonatomic, assign) int targetFormatIteration;
+@property (nonatomic, assign) NSUInteger convertibleMaterialCount;
+@property (nonatomic, assign) BOOL requiresConversion;
 @property (nonatomic, copy) NSArray<NSNumber *> *materialVersions;
 @property (nonatomic, copy) NSArray<NSString *> *warnings;
 @property (nonatomic, assign) BOOL mixedMetal;
@@ -34,14 +38,24 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy) NSString *summary;
 @end
 
+@class OPShaderExportResult;
+
 @interface OPShaderPackageValidator : NSObject
 + (nullable OPShaderPackReport *)validatePack:(NSString *)packPath
                          targetMaterialVersion:(uint64_t)targetMaterialVersion
+                        targetFormatIteration:(int)targetFormatIteration
                                          error:(NSString * _Nullable * _Nullable)errorOut;
-+ (nullable NSString *)exportPack:(NSString *)packPath
-                       toDirectory:(NSString *)directory
-                     targetVersion:(NSString *)targetVersion
-                             error:(NSString * _Nullable * _Nullable)errorOut;
++ (nullable OPShaderExportResult *)exportPack:(NSString *)packPath
+                                  toDirectory:(NSString *)directory
+                                targetVersion:(NSString *)targetVersion
+                        targetMaterialVersion:(uint64_t)targetMaterialVersion
+                      targetFormatIteration:(int)targetFormatIteration
+                                        error:(NSString * _Nullable * _Nullable)errorOut;
+@end
+
+@interface OPShaderExportResult : NSObject
+@property (nonatomic, copy) NSString *path;
+@property (nonatomic, assign) NSUInteger convertedMaterialCount;
 @end
 
 NS_ASSUME_NONNULL_END

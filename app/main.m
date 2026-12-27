@@ -4453,7 +4453,7 @@ didFinishDownloadingToURL:(NSURL *)location
 {
     NSInteger mode = self.modeControl.selectedSegmentIndex;
     if (mode == OPShaderModeIndex) {
-        self.modeHint.text = T(@"保留 OreUI，只注入 HynisLoader 加载光影。需要 iOS Metal 光影包；P0 只接受 material 版本已经匹配的光影包（不做自动转换）。产物未签名，重签后使用。");
+        self.modeHint.text = T(@"保留 OreUI，只注入 HynisLoader 加载光影。需要 iOS Metal 光影包；旧版 material 会自动转换到目标版本。产物未签名，重签后使用。");
     } else if (mode == OPInjectModeIndex) {
         self.modeHint.text = T(@"注入 3 个 dylib：HyniSign 让重签后的版本也能登录 Xbox 账号（已在未越狱设备实测），HyniSwizzleFPS 解锁帧率。如选择光影包，会校验并导出。产物未签名，用你的证书重签即可安装。");
     } else {
@@ -5605,7 +5605,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
         BOOL cancelled = NO;
         OPShaderTarget *target = nil;
         OPShaderPackReport *packReport = nil;
-        NSString *packOut = nil;
+        OPShaderExportResult *packOut = nil;
         NSString *packError = nil;
 
         if ((shaderMode || packPath.length) && OPHynisLoaderPaths().count == 0) {
@@ -5621,7 +5621,10 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
                                         target.shortVersion, (unsigned long long)target.materialVersion)];
                 if (packPath.length) {
                     packReport = [OPShaderPackageValidator
-                        validatePack:packPath targetMaterialVersion:target.materialVersion error:&err];
+                        validatePack:packPath
+                        targetMaterialVersion:target.materialVersion
+                        targetFormatIteration:target.materialFormatIteration
+                                               error:&err];
                     if (packReport) {
                         if (packReport.ok) {
                             [weakSelf engineLog:OPF(@"光影包校验通过：%@", packReport.summary)];
@@ -5655,6 +5658,8 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
             packOut = [OPShaderPackageValidator exportPack:packPath
                                               toDirectory:OPDocumentsPath()
                                             targetVersion:target.shortVersion
+                                    targetMaterialVersion:target.materialVersion
+                                  targetFormatIteration:target.materialFormatIteration
                                                     error:&packError];
         }
 
@@ -5673,11 +5678,20 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
                     : OPF(@"完成：%@", out.lastPathComponent);
                 [self appendLog:T(@"处理完成 ✓")];
                 if (packOut) {
-                    [self appendLog:OPF(@"光影包：%@（格式已匹配，原样导出）", packOut.lastPathComponent)];
+                    if (packOut.convertedMaterialCount > 0) {
+                        [self appendLog:OPF(@"光影包：%@（已转换 %lu 个 material 到 v%llu.%d）",
+                                            packOut.path.lastPathComponent,
+                                            (unsigned long)packOut.convertedMaterialCount,
+                                            (unsigned long long)target.materialVersion,
+                                            target.materialFormatIteration)];
+                    } else {
+                        [self appendLog:OPF(@"光影包：%@（格式已匹配，原样导出）", packOut.path.lastPathComponent)];
+                    }
                 } else if (packPath.length) {
                     [self appendLog:OPF(@"✗ 光影包导出失败：%@", packError ?: T(@"未知错误"))];
                 }
-                OPDebugUI(@"单文件完成 mode=%ld shaderPack=%@", (long)finalMode, packOut ?: @"(none)");
+                OPDebugUI(@"单文件完成 mode=%ld shaderPack=%@", (long)finalMode,
+                          packOut ? packOut.path : @"(none)");
             } else {
                 OPDebugErr(@"单文件失败：%@", err ?: @"未知错误");
                 self.statusLabel.text = T(@"失败");
@@ -5804,6 +5818,7 @@ static NSArray<NSDictionary<NSString *, id> *> *OPShaderDetectSections(
                 if (target && packPath.length) {
                     packReport = [OPShaderPackageValidator
                         validatePack:packPath targetMaterialVersion:target.materialVersion
+                        targetFormatIteration:target.materialFormatIteration
                                  error:&packErr];
                 }
             }
@@ -7859,10 +7874,11 @@ static int runShaderInfo(const char *ipaPath)
         fprintf(stderr, "FAILED: %s\n", (err ?: @"unknown").UTF8String);
         return 1;
     }
-    printf("bundle=%s\nversion=%s\nbuild=%s\nrenderdragon=%d\nmaterialVersion=%llu\nmaterialCount=%lu\n",
+    printf("bundle=%s\nversion=%s\nbuild=%s\nrenderdragon=%d\nmaterialVersion=%llu\nmaterialIteration=%d\nmaterialCount=%lu\n",
            target.bundleID.UTF8String, target.shortVersion.UTF8String,
            target.buildVersion.UTF8String, (int)target.renderDragon,
            (unsigned long long)target.materialVersion,
+           target.materialFormatIteration,
            (unsigned long)target.materialCount);
     return 0;
 }
@@ -7878,13 +7894,14 @@ static int runShaderCheck(const char *ipaPath, const char *packPath)
     }
     OPShaderPackReport *report = [OPShaderPackageValidator
         validatePack:[NSString stringWithUTF8String:packPath]
-        targetMaterialVersion:target.materialVersion error:&err];
+        targetMaterialVersion:target.materialVersion
+        targetFormatIteration:target.materialFormatIteration error:&err];
     if (!report) {
         fprintf(stderr, "FAILED pack: %s\n", (err ?: @"unknown").UTF8String);
         return 1;
     }
     printf("target=%s material=v%llu\ntarget.renderdragon=%d\npack.ok=%d\nmanifest=%d renderer=%d\n"
-           "materials=%lu metal=%lu androidOnly=%lu mismatch=%lu encrypted=%lu\n"
+           "materials=%lu metal=%lu androidOnly=%lu mismatch=%lu encrypted=%lu convertible=%lu needsConversion=%d\n"
            "pack.versions=%s\n",
            target.shortVersion.UTF8String, (unsigned long long)target.materialVersion,
            (int)target.renderDragon, (int)report.ok,
@@ -7893,10 +7910,52 @@ static int runShaderCheck(const char *ipaPath, const char *packPath)
            (unsigned long)report.androidOnlyMaterialCount,
            (unsigned long)report.versionMismatchCount,
            (unsigned long)report.encryptedMaterialCount,
+           (unsigned long)report.convertibleMaterialCount,
+           (int)report.requiresConversion,
            report.summary.UTF8String);
     if (report.failureMessage.length) printf("failure=%s\n", report.failureMessage.UTF8String);
     for (NSString *w in report.warnings) printf("warning=%s\n", w.UTF8String);
     return report.ok ? 0 : 1;
+}
+
+static int runShaderExport(const char *ipaPath, const char *packPath, const char *outDir)
+{
+    NSString *err = nil;
+    OPShaderTarget *target = [OPVersionResolver resolveIPA:[NSString stringWithUTF8String:ipaPath]
+                                                     error:&err];
+    if (!target) {
+        fprintf(stderr, "FAILED target: %s\n", (err ?: @"unknown").UTF8String);
+        return 1;
+    }
+    OPShaderPackReport *report = [OPShaderPackageValidator
+        validatePack:[NSString stringWithUTF8String:packPath]
+        targetMaterialVersion:target.materialVersion
+        targetFormatIteration:target.materialFormatIteration error:&err];
+    if (!report) {
+        fprintf(stderr, "FAILED pack: %s\n", (err ?: @"unknown").UTF8String);
+        return 1;
+    }
+    printf("pack.ok=%d convertible=%lu needsConversion=%d\n",
+           (int)report.ok, (unsigned long)report.convertibleMaterialCount,
+           (int)report.requiresConversion);
+    if (!report.ok) {
+        fprintf(stderr, "FAILED pack: %s\n", (report.failureMessage ?: @"unknown").UTF8String);
+        return 1;
+    }
+    OPShaderExportResult *result = [OPShaderPackageValidator
+        exportPack:[NSString stringWithUTF8String:packPath]
+        toDirectory:[NSString stringWithUTF8String:outDir]
+        targetVersion:target.shortVersion
+        targetMaterialVersion:target.materialVersion
+        targetFormatIteration:target.materialFormatIteration
+        error:&err];
+    if (!result) {
+        fprintf(stderr, "FAILED export: %s\n", (err ?: @"unknown").UTF8String);
+        return 1;
+    }
+    printf("export=%s\nconverted=%lu\n", result.path.UTF8String,
+           (unsigned long)result.convertedMaterialCount);
+    return 0;
 }
 
 int main(int argc, char *argv[])
@@ -7936,6 +7995,9 @@ int main(int argc, char *argv[])
         }
         if (argc >= 4 && strcmp(argv[1], "shadercheck") == 0) {
             return runShaderCheck(argv[2], argv[3]);
+        }
+        if (argc >= 5 && strcmp(argv[1], "shaderexport") == 0) {
+            return runShaderExport(argv[2], argv[3], argv[4]);
         }
         if (argc >= 2 && strcmp(argv[1], "trollstorecheck") == 0) {
             return runTrollStoreCheck();

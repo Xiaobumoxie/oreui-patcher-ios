@@ -26,7 +26,7 @@ clang -target arm64-apple-ios12.0 \
       -I "$SRC/core" \
       "$SRC/app/main.m" "$SRC/app/OPShaderSupport.m" \
       "$SRC/core/macho.c" "$SRC/core/zipipa.c" "$SRC/core/inject.c" \
-      "$SRC/core/material_probe.c" \
+      "$SRC/core/material_probe.c" "$SRC/core/material_convert.c" \
       -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore -framework ImageIO \
       -framework Security \
       $UTI_FLAGS \

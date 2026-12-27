@@ -212,7 +212,7 @@
 "光影包必须是 .mcpack 或 .zip 文件" = "The shader pack must be a .mcpack or .zip file";
 "复制光影包失败：%@" = "Couldn't copy shader pack: %@";
 "已选择光影包：%@" = "Selected shader pack: %@";
-"保留 OreUI，只注入 HynisLoader 加载光影。需要 iOS Metal 光影包；P0 只接受 material 版本已经匹配的光影包（不做自动转换）。产物未签名，重签后使用。" = "Keep OreUI and inject HynisLoader only. Requires an iOS Metal shader pack; P0 only accepts packs whose material version already matches (no automatic conversion). The output is unsigned; re-sign it before use.";
+"保留 OreUI，只注入 HynisLoader 加载光影。需要 iOS Metal 光影包；旧版 material 会自动转换到目标版本。产物未签名，重签后使用。" = "Keep OreUI and inject HynisLoader only. Requires an iOS Metal shader pack; older material versions are converted to the target version automatically. The output is unsigned; re-sign it before use.";
 "注入 3 个 dylib：HyniSign 让重签后的版本也能登录 Xbox 账号（已在未越狱设备实测），HyniSwizzleFPS 解锁帧率。如选择光影包，会校验并导出。产物未签名，用你的证书重签即可安装。" = "Injects 3 dylibs: HyniSign fixes Xbox sign-in for re-signed builds (tested on non-jailbroken devices), and HyniSwizzleFPS removes the frame-rate cap. If a shader pack is selected, it is validated and exported. The output is unsigned; re-sign with your certificate to install.";
 "App 内没有找到 libhynisloader.dylib，无法注入光影" = "libhynisloader.dylib is missing from the app; cannot inject shader support.";
 "校验光影包…" = "Validating shader pack…";
@@ -222,6 +222,7 @@
 "⚠︎ %@" = "⚠︎ %@";
 "光影包校验失败" = "Shader pack validation failed";
 "光影包：%@（格式已匹配，原样导出）" = "Shader pack: %@ (format matches; exported unchanged)";
+"光影包：%@（已转换 %lu 个 material 到 v%llu.%d）" = "Shader pack: %@ (converted %lu material(s) to v%llu.%d)";
 "✗ 光影包导出失败：%@" = "✗ Failed to export shader pack: %@";
 "完成：%@ + 光影包" = "Done: %@ + shader pack";
 "P0 批量处理暂不支持光影包，请逐个 IPA 处理" = "P0 batch processing doesn't support shader packs yet; process IPAs one at a time.";

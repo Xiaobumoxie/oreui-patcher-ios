@@ -30,11 +30,11 @@
 | 定位函数 | 移植 `main.py` 的两套策略：`named-registration`（`getTechStackForScreen` 交叉引用）与 `LC_FUNCTION_STARTS-structural`（指令形状打分） |
 | 打补丁 | 写 `00 00 80 52 C0 03 5F D6`（`mov w0,#0; ret`） |
 | 注入（可选） | `core/inject.c`：在 load commands 后面追加 3 条 `LC_LOAD_DYLIB`，并把 `HyniSign / libhynisloader / HyniSwizzleFPS` 以 0755 写进 `.app` |
-| 光影加载（P0，可选） | 选择 `.mcpack` / `.zip`；读取目标 IPA 的 RenderDragon material 版本，校验 manifest/renderer/Metal；HynisLoader 仍按旧路径注入 `.app` 根目录（`@executable_path/libhynisloader.dylib`）；导出未签名 IPA + 已匹配版本的光影包 |
+| 光影加载（可选） | 选择 `.mcpack` / `.zip`；读取目标 IPA 的 RenderDragon material 版本，校验 manifest/renderer/Metal；旧版 material 自动转换到目标格式；HynisLoader 仍按旧路径注入 `.app` 根目录（`@executable_path/libhynisloader.dylib`）；导出未签名 IPA + 转换后的光影包 |
 | 重打包 | 逐 entry 拷贝，只有主程序重新 deflate；保留压缩方式、时间戳、属性、注释 |
 | 自校验 | 重新打开产物、在补丁偏移回读 8 字节比对，不一致就删掉输出 |
 
-**不做的事**：不砸壳（需要 DumpDecrypter 之类）、不签名。P0 光影流程暂不做 `.material.bin` 跨版本自动转换。
+**不做的事**：不砸壳（需要 DumpDecrypter 之类）、不签名。光影包会自动做 `.material.bin` 格式转换，但不保证旧着色器逻辑在目标版本上完全一致。
 
 ## 2. 兼容性
 
@@ -142,13 +142,13 @@ clang -target arm64-apple-ios12.0 -isysroot "$SDK" -fobjc-arc -O2 \
      `HyniSign` 会 hook `SecItemAdd/CopyMatching/Update/Delete`、`SecKeyCreateRandomKey/GeneratePair`，
      把签名/钥匙串校验「脱敏」，这样**不用巨魔、只用证书重签也能登录 Xbox 账户**；
      `libhynisloader` 负责装载资源包，`HyniSwizzleFPS` 解帧率上限。
-   - **仅光影**：保留 OreUI，只注入 `libhynisloader`；选择的 `.mcpack` / `.zip` 会先校验目标 material 版本和 iOS Metal，再导出为 `*_ios_<版本>.mcpack`。P0 只接受版本已经匹配的光影包，不做自动转换。
+   - **仅光影**：保留 OreUI，只注入 `libhynisloader`；选择的 `.mcpack` / `.zip` 会先校验目标 material 版本和 iOS Metal，必要时自动转换为目标版本，再导出为 `*_ios_<版本>.mcpack`。
    - “去 OreUI + 注入”如果同时选择光影包，就是“去 OreUI + 光影”；也会校验并导出光影包。
    - **光影包**一行在“去 OreUI + 注入”和“仅光影”模式显示；点它选择 `.mcpack` / `.zip`，再点一次可更换/移除。
 3. 点「开始处理」，进度条走完会生成产物；处理中可点右上角「取消」；不需要的包在列表里**左滑 → 删除**即可清掉
 4. 产物出现在列表里后，**左滑 / 长按 → 分享**，用你的证书给**这个产物**签一次名再安装
 
-> 光影包（P0）：只校验 Android GLSL/ESSL 与 iOS Metal 平台、`manifest.json`、`renderer/` 和 material 版本；目标版本 material 与包不一致时会直接报错。App 无法直接写入 Minecraft 沙盒，因此采用方案 B：把导出的 `.mcpack` 导入 Minecraft，在 Global Resource Packs 中启用，再安装重签后的 IPA。HynisLoader 使用 App 内已有的 1.4.3 二进制，注入路径仍是旧的 `.app` 根目录，不新增 `Frameworks/` 路径。
+> 光影包：校验 Android GLSL/ESSL 与 iOS Metal 平台、`manifest.json`、`renderer/` 和 material 格式；v22/v23/v25/v26 的旧版 material 会自动转换到目标版本，无法解析、加密或包含不支持的平台时会阻断。App 无法直接写入 Minecraft 沙盒，因此采用方案 B：把导出的 `.mcpack` 导入 Minecraft，在 Global Resource Packs 中启用，再安装重签后的 IPA。HynisLoader 使用 App 内已有的 1.4.3 二进制，注入路径仍是旧的 `.app` 根目录，不新增 `Frameworks/` 路径。
 
 > 注入模式要求主程序头部有足够空闲空间（正常 Minecraft 包有 40 KB 左右）；
 > 空间不够会直接报错而不是硬改。产物里 3 个 dylib 都已放进 `.app` 并带上 0755 权限，

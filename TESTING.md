@@ -2,7 +2,39 @@
 
 环境：iPad · iPadOS 17.2 · roothide（越狱）· clang 14.0.0 · iPhoneOS16.5 SDK · 全流程在 iPad 本机完成。
 
-## 1.10.0 正式版（build 82，已发布）
+## 1.10.0（build 83，P1：material v26 解析/写入与自动转换，已发布）
+
+在 `core/material_convert.{c,h}` 用 C 实现 RenderDragon material 的完整解析、写入和目标版本转换；光影包校验/导出接入自动转换。
+
+### 实现
+
+- **格式解析**：读取 magic、`RenderDragon.CompiledMaterialDefinition`、版本、缓冲、uniform、uniform override、pass/variant/shader、结尾 magic；支持 material v22（迭代 0–3）、v23、v25（0–1）和 v26（0–2），并自动识别格式迭代。
+- **v26 写入与转换**：目标格式由目标 IPA 最小的内置 material 自动识别（1.26.71 为 v26.2）；转换时处理 buffer 的 4 字节未知字段、pass 的 flag domain 列表、`output_binding_signature`、uniform override、平台位图和 shader 平台索引/名称。`ESSL_300` 映射到 `ESSL_310`；目标版本不支持的 `Nvn` / `ESSL_100` 平台在转换时丢弃。Shader 字节保持不变。
+- **App 集成**：`OPVersionResolver` 增加 material 格式迭代；`OPShaderPackageValidator` 在版本/迭代不一致时标记可转换并允许处理；导出光影包时用 ZIP 写入器重写，只替换 `renderer/**/*.material.bin`，其他条目原样复制；部分版本匹配的包可混合转换。新增 CLI `shaderexport <ipa> <pack> <outdir>` 方便验证。
+- **界面**：仅光影模式提示改为说明旧版 material 会自动转换；处理完成日志显示实际转换的 material 数量。新增转换日志词条已加入 5 种语言。
+- **版本**：1.10.0 (build 83)；本次正式版替换 build 82 的正式包。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| C 解析（设备真实包） | 1.26.71：157 个 v26.2；3.10.35：248 个 v22.3 + 1 个 v22.2；1.21.51：128 个 v22.2；26.20：146 个 v25.0 + 3 个 v25.1；RTXStub（加密）按预期报错；1.27.0 的 v28 暂不支持 |
+| 批量转换回归 | 1.26.71 / 3.10.35 / 1.21.51 / 26.20 / 1.26.45 共 834 个未加密内置 material 全部转换到 26.2，并可重新通过完整解析 |
+| C / 独立原型比对 | NewbXStars RenderChunk（25.0）、Sky（25.0）和网易 Actor（22.3）的 C 转换产物与独立 Node 原型逐字节一致 |
+| 光影包校验 | NewbXStars 包 13 个 material（12 个 Metal）识别为 v25，`needsConversion=1`、`convertible=13`；v22 单包识别 v22，可转换；v26.2 包 `needsConversion=0` |
+| 光影包导出 | v25 包导出 13 个 material，解包后全部为 v26.2；v22 包导出 1 个，解包为 v26.2；v26.2 包 `converted=0`，原样复制；无 `.partial` 残留 |
+| 构建 | iPad 本机 `sh build.sh`，0 warning；IPA 内 `Info.plist` 为 1.10.0 (83) |
+| 回归 | `selftest` 通过；`updateparsetest` 7 个用例通过 |
+| 发布包 | `OreUI-Patcher-1.10.0.ipa`（567,382 字节，SHA256 `76f5272d9132b947785eed4838cc839a23dd32b57d61eced255fa15035496702`）；build 82 包保留为 `OreUI-Patcher-1.10.0-build82.ipa` |
+
+### P1 已知限制
+
+- 目标只支持 material v26；v28（1.27 预览）和更新版本尚未实现转换。
+- 加密 material 仍阻断；目标版本不支持的平台（`Nvn`、`ESSL_100`）在转换时丢弃；只转换 `renderer` 路径下的 `.material.bin`。
+- 只改格式，不改 shader 逻辑；旧 shader 在目标版本上的实际渲染效果仍需游戏内验证。
+- 批量处理仍不支持带光影包。
+
+## 1.10.0 正式版（build 82，已由 build 83 替换）
 
 > 1.10.0 已作为正式版 v1.10.0 发布；以下保留 build 76–82 的测试验证记录。
 

@@ -1,5 +1,6 @@
 #import "OPShaderSupport.h"
 
+#include "material_convert.h"
 #include "material_probe.h"
 #include "zipipa.h"
 
@@ -33,26 +34,6 @@ static NSData * _Nullable OPReadZipEntry(zip_reader *zr, size_t idx,
     }
     char err[256] = {0};
     if (zip_peek(zr, idx, 0, data.mutableBytes, (size_t)usize, err, sizeof(err)) != 0) {
-        OPSetError(errorOut, [NSString stringWithFormat:@"读取 entry 失败：%s", err]);
-        return nil;
-    }
-    return data;
-}
-
-static NSData * _Nullable OPReadZipEntryPrefix(zip_reader *zr, size_t idx,
-                                               size_t maxBytes,
-                                               NSString * _Nullable * _Nullable errorOut)
-{
-    uint64_t usize = zr->ents[idx].usize;
-    size_t want = (usize < (uint64_t)maxBytes) ? (size_t)usize : maxBytes;
-    if (want == 0) return [NSData data];
-    NSMutableData *data = [NSMutableData dataWithLength:want];
-    if (!data) {
-        OPSetError(errorOut, @"内存不足");
-        return nil;
-    }
-    char err[256] = {0};
-    if (zip_peek(zr, idx, 0, data.mutableBytes, want, err, sizeof(err)) != 0) {
         OPSetError(errorOut, [NSString stringWithFormat:@"读取 entry 失败：%s", err]);
         return nil;
     }
@@ -163,21 +144,29 @@ static NSString *OPMaterialVersionList(NSArray<NSNumber *> *versions)
     target.buildVersion = buildVersion;
     target.materialCount = materialCount;
     target.renderDragon = hasRenderer;
+    target.materialFormatIteration = -1;
 
     if (materialCount > 0) {
-        NSData *prefix = OPReadZipEntryPrefix(&zr, sampleIdx, 1024, errorOut);
-        if (!prefix) {
+        NSData *sample = OPReadZipEntry(&zr, sampleIdx, OPMaterialMaxBytes, errorOut);
+        if (!sample) {
             zip_close(&zr);
             return nil;
         }
+        OPMaterialFormatInfo format;
+        char ferr[256] = {0};
         OPMaterialProbeResult probe;
         char perr[256] = {0};
-        if (op_material_probe(prefix.bytes, prefix.length, &probe, perr, sizeof(perr)) == 0) {
+        if (op_material_detect_format(sample.bytes, sample.length, &format,
+                                      ferr, sizeof(ferr)) == 0) {
+            target.materialVersion = format.version;
+            target.materialFormatIteration = format.iteration;
+        } else if (op_material_probe(sample.bytes, sample.length,
+                                     &probe, perr, sizeof(perr)) == 0) {
             target.materialVersion = probe.version;
         } else {
             zip_close(&zr);
             OPSetError(errorOut, [NSString stringWithFormat:@"目标 material 样例（%@）解析失败：%s",
-                                  sampleName ?: @"?", perr]);
+                                  sampleName ?: @"?", ferr[0] ? ferr : perr]);
             return nil;
         }
     }
@@ -195,10 +184,60 @@ static NSString *OPMaterialVersionList(NSArray<NSNumber *> *versions)
 @implementation OPShaderPackReport
 @end
 
+@implementation OPShaderExportResult
+@end
+
+/* Decide whether one material entry must be converted for export.
+   Returns 0 on success; sets *needsConversion and, on failure, *why. */
+static int OPMaterialExportDecision(NSData *data, uint64_t targetVersion,
+                                    int targetIteration, BOOL *needsConversion,
+                                    NSString * _Nullable * _Nullable why)
+{
+    OPMaterialFormatInfo format;
+    char ferr[256] = {0};
+    if (op_material_detect_format(data.bytes, data.length, &format,
+                                  ferr, sizeof(ferr)) == 0) {
+        BOOL needs = (format.version != targetVersion);
+        if (!needs && targetVersion == 26 && targetIteration >= 0) {
+            needs = (format.iteration != targetIteration);
+        }
+        if (needs && !(targetVersion == 26 && targetIteration >= 0)) {
+            if (why) *why = [NSString stringWithFormat:
+                @"material v%u.%d 无法自动转换到目标 v%llu",
+                format.version, format.iteration, (unsigned long long)targetVersion];
+            return -1;
+        }
+        if (needsConversion) *needsConversion = needs;
+        return 0;
+    }
+
+    OPMaterialProbeResult probe;
+    char perr[256] = {0};
+    if (op_material_probe(data.bytes, data.length, &probe,
+                          perr, sizeof(perr)) != 0) {
+        if (why) *why = [NSString stringWithFormat:@"material 解析失败：%s", ferr];
+        return -1;
+    }
+    if (probe.encrypted) {
+        if (why) *why = @"包含加密 material，当前无法转换";
+        return -1;
+    }
+    if (probe.version != targetVersion) {
+        if (why) *why = [NSString stringWithFormat:
+            @"material v%llu 无法解析/转换到目标 v%llu",
+            (unsigned long long)probe.version,
+            (unsigned long long)targetVersion];
+        return -1;
+    }
+    if (needsConversion) *needsConversion = NO;
+    return 0;
+}
+
 @implementation OPShaderPackageValidator
 
 + (nullable OPShaderPackReport *)validatePack:(NSString *)packPath
                          targetMaterialVersion:(uint64_t)targetMaterialVersion
+                        targetFormatIteration:(int)targetFormatIteration
                                          error:(NSString * _Nullable * _Nullable)errorOut
 {
     zip_reader zr;
@@ -272,6 +311,7 @@ static NSString *OPMaterialVersionList(NSArray<NSNumber *> *versions)
 
     OPShaderPackReport *report = [[OPShaderPackReport alloc] init];
     report.targetMaterialVersion = targetMaterialVersion;
+    report.targetFormatIteration = targetFormatIteration;
     report.manifestOK = YES;
     report.rendererOK = YES;
     report.materialCount = materialCount;
@@ -285,6 +325,9 @@ static NSString *OPMaterialVersionList(NSArray<NSNumber *> *versions)
     NSUInteger androidOnly = 0;
     NSUInteger mismatch = 0;
     NSUInteger encrypted = 0;
+    NSUInteger convertible = 0;
+    BOOL needsConversion = NO;
+    NSString *conversionError = nil;
     NSString *firstReadError = nil;
     for (NSNumber *boxedIndex in materialIndices) {
         size_t idx = [boxedIndex unsignedIntegerValue];
@@ -305,6 +348,36 @@ static NSString *OPMaterialVersionList(NSArray<NSNumber *> *versions)
         if (probe.metal_count == 0 && probe.android_count > 0) androidOnly++;
         if (probe.encrypted) encrypted++;
         if (targetMaterialVersion != 0 && probe.version != targetMaterialVersion) mismatch++;
+
+        /* For v26 targets, also compare the format iteration so old v26
+           packs can be rewritten to the exact format shipped by the game. */
+        BOOL wantDetect = (targetMaterialVersion == 26) ||
+                          (probe.version != targetMaterialVersion);
+        if (!probe.encrypted && wantDetect && !conversionError) {
+            OPMaterialFormatInfo format;
+            char ferr[256] = {0};
+            if (op_material_detect_format(data.bytes, data.length,
+                                          &format, ferr, sizeof(ferr)) == 0) {
+                BOOL needs = (format.version != targetMaterialVersion);
+                if (!needs && targetMaterialVersion == 26 && targetFormatIteration >= 0) {
+                    needs = (format.iteration != targetFormatIteration);
+                }
+                if (needs) {
+                    if (targetMaterialVersion == 26 && targetFormatIteration >= 0) {
+                        needsConversion = YES;
+                        convertible++;
+                    } else if (format.version != targetMaterialVersion) {
+                        conversionError = [NSString stringWithFormat:
+                            @"%@ 是 material v%u.%d，目标 v%llu；当前无法自动转换",
+                            entryName, format.version, format.iteration,
+                            (unsigned long long)targetMaterialVersion];
+                    }
+                }
+            } else if (probe.version != targetMaterialVersion) {
+                conversionError = [NSString stringWithFormat:
+                    @"%@ 无法解析/转换：%s", entryName, ferr];
+            }
+        }
     }
 
     zip_close(&zr);
@@ -317,6 +390,8 @@ static NSString *OPMaterialVersionList(NSArray<NSNumber *> *versions)
     report.androidOnlyMaterialCount = androidOnly;
     report.versionMismatchCount = mismatch;
     report.encryptedMaterialCount = encrypted;
+    report.convertibleMaterialCount = convertible;
+    report.requiresConversion = needsConversion;
     report.materialVersions = [[versionSet allObjects]
         sortedArrayUsingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) {
             return [a compare:b];
@@ -326,15 +401,18 @@ static NSString *OPMaterialVersionList(NSArray<NSNumber *> *versions)
     if (metal == 0) {
         report.ok = NO;
         report.failureMessage = @"未检测到 iOS Metal 着色器，疑似 Android GLSL/ESSL 专用光影包";
-    } else if (mismatch > 0) {
-        report.ok = NO;
-        report.failureMessage = [NSString stringWithFormat:
-            @"光影包 material 版本 %@，目标版本 v%llu；需要先转换（P0 暂未实现自动转换）",
-            OPMaterialVersionList(report.materialVersions),
-            (unsigned long long)targetMaterialVersion];
     } else if (encrypted > 0) {
         report.ok = NO;
         report.failureMessage = @"光影包包含加密 material，当前无法校验/转换";
+    } else if (conversionError) {
+        report.ok = NO;
+        report.failureMessage = conversionError;
+    } else if (mismatch > 0 && !needsConversion) {
+        report.ok = NO;
+        report.failureMessage = [NSString stringWithFormat:
+            @"光影包 material 版本 %@，目标版本 v%llu；无法自动转换",
+            OPMaterialVersionList(report.materialVersions),
+            (unsigned long long)targetMaterialVersion];
     } else if (report.mixedMetal) {
         [warnings addObject:[NSString stringWithFormat:
             @"有 %lu/%lu 个 material 未包含 Metal，部分材质可能无法在 iOS 显示",
@@ -344,17 +422,26 @@ static NSString *OPMaterialVersionList(NSArray<NSNumber *> *versions)
         report.ok = YES;
     }
     report.warnings = warnings;
-    report.summary = [NSString stringWithFormat:
+    NSString *summary = [NSString stringWithFormat:
         @"material %lu 个 · Metal %lu 个 · Android-only %lu 个 · material 版本 %@",
         (unsigned long)materialCount, (unsigned long)metal,
         (unsigned long)androidOnly, OPMaterialVersionList(report.materialVersions)];
+    if (needsConversion) {
+        summary = [summary stringByAppendingFormat:
+            @" · 将转换 %lu 个到 v%llu.%d",
+            (unsigned long)convertible, (unsigned long long)targetMaterialVersion,
+            targetFormatIteration];
+    }
+    report.summary = summary;
     return report;
 }
 
-+ (nullable NSString *)exportPack:(NSString *)packPath
-                       toDirectory:(NSString *)directory
-                     targetVersion:(NSString *)targetVersion
-                             error:(NSString * _Nullable * _Nullable)errorOut
++ (nullable OPShaderExportResult *)exportPack:(NSString *)packPath
+                                  toDirectory:(NSString *)directory
+                                targetVersion:(NSString *)targetVersion
+                        targetMaterialVersion:(uint64_t)targetMaterialVersion
+                      targetFormatIteration:(int)targetFormatIteration
+                                        error:(NSString * _Nullable * _Nullable)errorOut
 {
     NSFileManager *fm = [NSFileManager defaultManager];
     if (![fm fileExistsAtPath:packPath]) {
@@ -379,18 +466,170 @@ static NSString *OPMaterialVersionList(NSArray<NSNumber *> *versions)
     NSError *e = nil;
     NSString *partial = [dest stringByAppendingString:@".partial"];
     [fm removeItemAtPath:partial error:NULL];
-    if (![fm copyItemAtPath:packPath toPath:partial error:&e]) {
-        OPSetError(errorOut, [NSString stringWithFormat:@"复制光影包失败：%@",
-                              e.localizedDescription ?: @"未知错误"]);
+
+    zip_reader scan;
+    memset(&scan, 0, sizeof(scan));
+    char zerr[512] = {0};
+    if (zip_open(&scan, packPath.fileSystemRepresentation, zerr, sizeof(zerr)) != 0) {
+        OPSetError(errorOut, [NSString stringWithFormat:@"不是有效的 mcpack/zip：%s", zerr]);
         return nil;
     }
+    BOOL needsConversion = NO;
+    NSString *decisionError = nil;
+    for (size_t i = 0; i < scan.n && !decisionError; i++) {
+        const char *entryName = scan.ents[i].name;
+        if (!OPIsRendererPath(entryName)) continue;
+        size_t l = strlen(entryName);
+        if (l <= 13 || strcmp(entryName + l - 13, ".material.bin") != 0) continue;
+        NSData *data = OPReadZipEntry(&scan, i, OPMaterialMaxBytes, NULL);
+        if (!data) {
+            decisionError = [NSString stringWithFormat:@"无法读取 %s", entryName];
+            break;
+        }
+        BOOL needs = NO;
+        NSString *why = nil;
+        if (OPMaterialExportDecision(data, targetMaterialVersion,
+                                     targetFormatIteration, &needs, &why) != 0) {
+            decisionError = [NSString stringWithFormat:@"%@：%@",
+                             [NSString stringWithUTF8String:entryName],
+                             why ?: @"material 无法转换"];
+            break;
+        }
+        if (needs) needsConversion = YES;
+    }
+    zip_close(&scan);
+    if (decisionError) {
+        OPSetError(errorOut, decisionError);
+        return nil;
+    }
+
+    OPShaderExportResult *result = [[OPShaderExportResult alloc] init];
+    result.path = dest;
+    result.convertedMaterialCount = 0;
+
+    if (!needsConversion) {
+        if (![fm copyItemAtPath:packPath toPath:partial error:&e]) {
+            OPSetError(errorOut, [NSString stringWithFormat:@"复制光影包失败：%@",
+                                  e.localizedDescription ?: @"未知错误"]);
+            return nil;
+        }
+        if (![fm moveItemAtPath:partial toPath:dest error:&e]) {
+            [fm removeItemAtPath:partial error:NULL];
+            OPSetError(errorOut, [NSString stringWithFormat:@"复制光影包失败：%@",
+                                  e.localizedDescription ?: @"未知错误"]);
+            return nil;
+        }
+        return result;
+    }
+
+    zip_reader zr;
+    memset(&zr, 0, sizeof(zr));
+    if (zip_open(&zr, packPath.fileSystemRepresentation, zerr, sizeof(zerr)) != 0) {
+        OPSetError(errorOut, [NSString stringWithFormat:@"不是有效的 mcpack/zip：%s", zerr]);
+        return nil;
+    }
+    zip_writer zw;
+    memset(&zw, 0, sizeof(zw));
+    char werr[512] = {0};
+    if (zw_open(&zw, partial.fileSystemRepresentation, werr, sizeof(werr)) != 0) {
+        zip_close(&zr);
+        OPSetError(errorOut, [NSString stringWithFormat:@"无法创建光影包：%s", werr]);
+        return nil;
+    }
+    zw_set_compression(&zw, 6);
+
+    NSUInteger converted = 0;
+    NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"opmat-%@.material.bin", NSUUID.UUID.UUIDString]];
+    char rerr[512] = {0};
+    int rc = 0;
+    for (size_t i = 0; i < zr.n && rc == 0; i++) {
+        const char *entryName = zr.ents[i].name;
+        BOOL isMaterial = OPIsRendererPath(entryName);
+        if (isMaterial) {
+            size_t l = strlen(entryName);
+            isMaterial = l > 13 &&
+                strcmp(entryName + l - 13, ".material.bin") == 0;
+        }
+        if (!isMaterial) {
+            rc = zw_copy_entry(&zw, &zr, i, rerr, sizeof(rerr));
+            continue;
+        }
+        NSData *data = OPReadZipEntry(&zr, i, OPMaterialMaxBytes, NULL);
+        if (!data) {
+            OPSetError(errorOut, [NSString stringWithFormat:@"无法读取 %s", entryName]);
+            rc = -1;
+            break;
+        }
+        BOOL needs = NO;
+        NSString *why = nil;
+        if (OPMaterialExportDecision(data, targetMaterialVersion,
+                                     targetFormatIteration, &needs, &why) != 0) {
+            OPSetError(errorOut, [NSString stringWithFormat:@"%s：%@",
+                                  entryName, why ?: @"material 无法转换"]);
+            rc = -1;
+            break;
+        }
+        if (!needs) {
+            rc = zw_copy_entry(&zw, &zr, i, rerr, sizeof(rerr));
+            continue;
+        }
+        uint8_t *convertedData = NULL;
+        size_t convertedLen = 0;
+        char cerr[512] = {0};
+        if (op_material_convert_to(data.bytes, data.length,
+                                   (uint32_t)targetMaterialVersion,
+                                   targetFormatIteration,
+                                   &convertedData, &convertedLen,
+                                   cerr, sizeof(cerr)) != 0) {
+            OPSetError(errorOut, [NSString stringWithFormat:@"%s 转换失败：%s",
+                                  entryName, cerr]);
+            rc = -1;
+            break;
+        }
+        NSData *outData = [NSData dataWithBytesNoCopy:convertedData
+                                               length:convertedLen
+                                         freeWhenDone:YES];
+        NSError *writeErr = nil;
+        if (![outData writeToFile:tmpPath options:NSDataWritingAtomic error:&writeErr]) {
+            OPSetError(errorOut, [NSString stringWithFormat:@"写入临时 material 失败：%@",
+                                  writeErr.localizedDescription ?: @"未知错误"]);
+            rc = -1;
+            break;
+        }
+        rc = zw_replace_entry(&zw, &zr, i, tmpPath.fileSystemRepresentation,
+                              rerr, sizeof(rerr));
+        [fm removeItemAtPath:tmpPath error:NULL];
+        if (rc == 0) converted++;
+    }
+    zip_close(&zr);
+    [fm removeItemAtPath:tmpPath error:NULL];
+
+    if (rc == 0) {
+        if (zw_finish(&zw, werr, sizeof(werr)) != 0) rc = -1;
+    }
+    if (rc != 0) {
+        zw_abort(&zw);
+        [fm removeItemAtPath:partial error:NULL];
+        if (!errorOut || !*errorOut) {
+            OPSetError(errorOut, [NSString stringWithFormat:@"重写光影包失败：%s",
+                                  rerr[0] ? rerr : werr]);
+        }
+        return nil;
+    }
+    if (fclose(zw.f) != 0) { zw.f = NULL; }
+    zw.f = NULL;
+    free(zw.cd);
+    free(zw.copybuf);
     if (![fm moveItemAtPath:partial toPath:dest error:&e]) {
         [fm removeItemAtPath:partial error:NULL];
         OPSetError(errorOut, [NSString stringWithFormat:@"复制光影包失败：%@",
                               e.localizedDescription ?: @"未知错误"]);
         return nil;
     }
-    return dest;
+    result.path = dest;
+    result.convertedMaterialCount = converted;
+    return result;
 }
 
 @end
