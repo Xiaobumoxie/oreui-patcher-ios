@@ -404,6 +404,16 @@ void zw_set_progress(zip_writer *zw, zip_progress_fn progress, void *ctx)
     zw->progress_ctx = ctx;
 }
 
+void zw_set_copy_progress(zip_writer *zw, zip_progress_fn progress, void *ctx,
+                          uint64_t done, uint64_t total)
+{
+    if (!zw) return;
+    zw->copy_progress = progress;
+    zw->copy_progress_ctx = ctx;
+    zw->copy_done = done;
+    zw->copy_total = total;
+}
+
 void zw_set_compression(zip_writer *zw, int level)
 {
     if (!zw) return;
@@ -527,6 +537,16 @@ int zw_copy_entry(zip_writer *zw, zip_reader *zr, size_t idx, char *err, size_t 
         }
         zw->pos += got;
         left -= got;
+        if (zw->copy_total) {
+            zw->copy_done += got;
+            if (zw->copy_progress &&
+                zw->copy_progress(zw->copy_progress_ctx, zw->copy_done, zw->copy_total)) {
+                free(lname);
+                free(lextra);
+                seterr(err, errlen, "cancelled");
+                return -2;
+            }
+        }
     }
 
     int rc = append_central(zw, e, lho, e->crc, e->csize, e->usize, lname, lnlen, cleanbuf, clen);

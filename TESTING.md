@@ -2,6 +2,181 @@
 
 环境：iPad · iPadOS 17.2 · roothide（越狱）· clang 14.0.0 · iPhoneOS16.5 SDK · 全流程在 iPad 本机完成。
 
+## 1.10.0 正式版（build 82，已发布）
+
+> 1.10.0 已作为正式版 v1.10.0 发布；以下保留 build 76–82 的测试验证记录。
+
+修复「仅光影」模式下点“检测能否处理”仍然执行 OreUI 检测的问题。
+
+### 修复
+
+- `detectTapped` 现在读取当前模式：`仅去 OreUI` 和未选光影包的 `去 OreUI + 注入` 才执行原 OreUI `inspectIPA`。
+- `仅光影` 不再执行 OreUI 检测，改为读取目标 IPA 的 RenderDragon/material 版本、确认 HynisLoader 是否内置，并校验已选光影包。
+- `去 OreUI + 注入` 选择光影包时同时检测 OreUI 和光影包；任一不满足会显示“无法处理”且不显示“开始处理”。
+- `OPDetectSheet` 增加自定义结果布局；光影检测结果显示“检测信息”和“光影包”两节，包含目标版本、material 版本、HynisLoader、光影包 material/Metal 统计和错误。
+- 不签名、不重构现有处理引擎、HynisLoader 仍走旧的 `.app` 根目录注入路径。
+
+### 验证
+
+| 场景 | 结果 |
+|---|---|
+| `仅去 OreUI` | 原 OreUI 检测面板，`custom=0` |
+| `去 OreUI + 注入` + v26 包 | 自定义面板，`canProcess=1`，显示 OreUI 定位信息、目标 material v26、HynisLoader 已内置、v26 光影包通过 |
+| `仅光影` + v26 包 | 自定义面板，`canProcess=1`，不显示 OreUI；显示目标 1.26.71 / material v26 与光影包校验 |
+| `仅光影`，未选光影包 | 自定义面板，`canProcess=1`，提示只注入 HynisLoader |
+| `仅光影` + v22 包 | `canProcess=0`，状态“无法处理”，显示 v22→v26 转换限制 |
+| 构建/回归 | `sh build.sh` 0 warning；`selftest` 通过；IPA 内 1.10.0 (82) |
+
+构建 82 包体：556,609 字节；SHA256 `90f58d2efc3d6dfc57afeb38074bcbcc0421ef5213d69e962b80eef29f54afea`。
+
+## 1.10.0 测试版（build 81，P0：光影加载注入，未发布）
+
+按用户要求先做 P0：保留现有代码与注入路径，不重构、不迁移到 Frameworks、不做签名。新增“仅光影”模式，支持选择 `.mcpack` / `.zip` 光影包、读取目标 IPA 的 RenderDragon material 版本、校验 Metal 着色器、注入 HynisLoader、导出未签名 IPA 和已匹配版本的光影包。
+
+### 实现
+
+- **目标解析**：`core/material_probe.c` 读取 `.material.bin` 头部（magic、版本、加密类型）并扫描 platform-name 记录；`app/OPShaderSupport.m` 用内置 `data/renderer/materials/*.material.bin` 判断目标 material 版本和 RenderDragon，不只看版本号字符串。
+- **光影包校验**：检查根目录 `manifest.json`、`header.uuid`、`renderer/` 或 `subpacks/*/renderer/`；逐个读取 `.material.bin`，统计 Metal / ESSL / 其它平台和 material 版本；无 Metal、版本不一致、加密 material 都明确报错。
+- **仅光影模式**：`OPEngine` 增加 `removeOreUI:NO` 分支，跳过 OreUI 定位/8 字节补丁，只注入 `libhynisloader.dylib`；旧路径不变：文件放在 `.app` 根目录，加载项为 `@executable_path/libhynisloader.dylib`。
+- **两种模式**：第三段模式“仅光影”；原有“去 OreUI + 注入”不变，选择光影包时还会校验并导出；原“仅去 OreUI”不变。
+- **光影包导入/导出**：处理页新增“光影包”行，可从文件选择器导入 `.mcpack` / `.zip`；输出时复制到 Documents，命名为 `*_ios_<目标版本>.mcpack`，使用 `.partial` 后原子改名。
+- **不签名**：`IPAExporter` 仍复用现有写出流程，不调用 codesign/ldid/zsign；产物交给外部签名软件或 TrollStore。
+- Info.plist 仍为 1.10.0，build 号升到 81。
+
+### 验证
+
+环境：iPadOS 17.2，测试 App 通过旧 sandbox 容器路径运行。
+
+| 项 | 结果 |
+|---|---|
+| 编译 | `sh build.sh`，0 warning；IPA 内 `Info.plist` 为 1.10.0 (81) |
+| 包体 | 551,085 字节；SHA256 `5637cbbc4b0244df4ca8461c24c185018a1ddabeb184a0ad2badd8fa369f5f2f` |
+| 目标解析 | 1.26.71：material v26，内置 material 158 个；3.10.35：material v22，250 个；无内置材料的合成 IPA 明确失败 |
+| 光影包校验 | v26 包通过；v22 包对 1.26.71 报版本不一致；合成的 Android-only（仅 ESSL_310，无 Metal）被阻断；v22 包对 3.10.35 通过 |
+| 仅光影注入 | 698MB 包脚本/UI 均产出 `_shader.ipa`；输出含 `libhynisloader.dylib`（89920 字节）和 `LC_LOAD_DYLIB` 的 `@executable_path/libhynisloader.dylib`；`inspect` 回读 `patched=0`，确认未改 OreUI |
+| 两者都做 | “去 OreUI + 注入”选光影包：产出 `_No_oreui_all.ipa`，`inspect` 回读 `patched=1`，包含 HyniSign / libhynisloader / HyniSwizzleFPS 三个 dylib，并导出光影包 |
+| 光影包导入/导出 | 通过测试钩子模拟文件选择器导入，成功移动到 Documents；导出包为 `.mcpack`，无 `.partial` 残留 |
+| 界面 | 三段模式、光影包行、隐藏/显示、中文与英文文案；版本不匹配时状态失败并显示原因 |
+| 回归 | 旧“仅去 OreUI”小包 patch 正常；`selftest`、`updateparsetest` 通过 |
+
+### P0 已知限制
+
+- **不自动转换 material 版本**：v26 以外的旧包会明确报错；当前 `material-updater`/`materialbin` 不能覆盖本机 1.26.71 的 v26，P1 再用 C 补格式读写。
+- **平台识别是轻量扫描**：只读 material 头部和 platform-name 记录，未做完整 material 结构解析；P1 补完整 C 解析器。
+- **资源包按方案 B 交付**：App 不能写入 Minecraft 沙盒；用户需把导出的 `.mcpack` 导入 Minecraft 并在 Global Resource Packs 中启用。
+- **批量处理暂不支持光影包**：选择光影包时批量按钮会拒绝；仅光影模式不带包可批量注入 loader。
+- **光影包输出不在 App 的 IPA 列表里**：输出文件在 App Documents，可通过“文件”访问和分享。
+- **不签名、不安装**：不验证外部重签结果，也不实现 TrollStore/证书逻辑。
+- 版本仍是 1.10.0 测试版，未发布。
+
+## 1.10.0 测试版（build 80，未发布）
+
+修复处理剩余时间不准的问题。主要原因是重写阶段固定把 84% 的进度分给主程序：对大包来说，复制普通 entry 往往耗时更长；复制阶段此前按 entry 数量推进，单条大文件期间进度不动；批量处理按文件个数平均分配进度。
+
+### 修复
+
+- **按包结构动态分配阶段进度**：根据主程序压缩/解压大小、压缩档位、普通 entry 压缩字节数和要注入的 dylib 数量，估算解开、分析/注入、重写主程序、复制 entry、校验各阶段耗时，再分配进度区间；进度更接近实际时间。
+- **复制 entry 也按字节上报**：`core/zipipa.c` 的 `zw_copy_entry` 增加独立的 copy progress 回调，主程序之前和之后的 entry 复制都持续上报已复制字节，大文件不再卡进度；回调同时支持取消。
+- **进度回调节流**：`zipProgress` 只在进度变化至少 0.1% 时通知 UI，避免数万个小 entry 产生数十万次主线程更新（实测 2.1GB 包进度回调从约 3.4 万次降到约 750 次）。
+- **批量进度按文件大小加权**：批量处理不再按文件个数均分，3 个不同大小的 IPA 会按字节占比推进；单文件和批量都继续用 0.7 / 0.3 平滑，变快立即缩短、变慢平滑。
+- **ETA 读取最新目标进度**：不再读取带动画的 `UIProgressView.progress`，改用引擎回调保存的最新值，避免动画过程导致估算滞后。
+- Info.plist 升到 1.10.0 (80)。
+
+### 验证
+
+环境：iPadOS 17.2，测试 App 内运行 CLI，真实包通过硬链接读取（不复制原包）。
+
+| 项 | 结果 |
+|---|---|
+| 编译 | `sh build.sh`，0 warning；IPA 内 `Info.plist` 为 1.10.0 (80)；`-Wunguarded-availability` 无输出 |
+| 包体 | 533,207 字节；SHA256 `628b096be2307fd9717df83a5e58a8f790fded8454c6123e30412c59bb838b1c` |
+| 2.1GB 包 | 2,164,532,840 字节，24.41 秒；按真实进度时间戳和界面同一 1 秒计时器/0.7-0.3 平滑复算，ETA 平均绝对误差 1.40 秒、最大 2.59 秒 |
+| 698MB 包（注入） | 731,790,522 字节，17.78 秒；ETA 平均绝对误差 0.42 秒、最大 1.78 秒 |
+| 698MB 包（不注入） | 18.83 秒；ETA 平均绝对误差 0.85 秒；分析 Mach-O 阶段有约 5 秒的瞬态误差，之后恢复 |
+| 取消 | `OP_CANCEL_AFTER_MS=3000`：输出 `FAILED: Cancelled`，没有残留 `.partial` 或输出文件 |
+| 基础检查 | `selftest` 通过（含选中行点击回归）；合成包 `inspect`/`patch` 通过；`updateparsetest` 7 个用例通过 |
+| 进度回调量 | 2.1GB 包约 750 次（节流前约 3.4 万次）；2.1GB 实际耗时 24.41 秒，与修改前后同一环境上的正常耗时接近 |
+
+## 1.10.0 测试版（build 79，未发布）
+
+在 build 78 上做包体优化，并检查、修复发现的问题；界面视觉与 build 78 相同。
+
+### 包体优化
+
+- 不打包 `Info.plist` 未引用的 `AppIcon1024.png`（1,962,736 字节，保留源码文件供 App Store 资料使用）和只给非视网膜 iPad 用的 `AppIcon76x76@1x~ipad.png`（14,842 字节）。
+- 编译加入 `-Wl,-dead_strip`；签名前用 `llvm-strip --strip-all` 裁剪符号，可执行文件从 552,288 字节降到 482,512 字节。
+- 打包改用 `zip -9`。
+- IPA 从 build 78 的 2,523,471 字节降到 530,809 字节，约减少 79.0%。
+
+### 问题修复
+
+- **选中选项行无法点击**：`OPChoiceRow` 的选中底色视图覆盖在行上，且默认 `userInteractionEnabled = YES`，点击选中的行时会截走触摸。现已关闭该视图的交互，并给 `selftest` 增加 `choice selected-middle -> OPChoiceRow OK` 回归检查。
+- 复核了新 UI 风格开关（包括关闭后的系统弹窗回退和持久化）、iPad 双列底部对齐、语言/清理日志面板，没有发现新的回归。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| 编译 | iPad 本机 `sh build.sh`，0 warning；IPA 内 `Info.plist` 为 1.10.0 (79)；`-Wunguarded-availability` 无输出 |
+| 包体 | 530,809 字节；SHA256 `c90d8a41442d3f05b925aceabd2bfeddb5f4189759a70c5a5b36bbdefe94bcd4` |
+| 内核/CLI | `selftest` 通过（含选中行点击回归检查）；合成样本 `inspect`/`patch` 通过（产物 802 字节）；`updateparsetest` 7 个用例通过 |
+| 界面 | 新 UI、选中行样式、设置卡片、双列底部对齐正常；`OP_MODERN_UI=1/0` 下语言/清理日志分别为 `OPChoiceSheet`/`OPConfirmSheet` 和两个 `UIAlertController` |
+| 开关 | `OP_TOGGLE_MODERN_UI=1` 实际走页面开关：开 → 关 → 新进程保持关 → 再开 |
+| 词条 | 5 种语言各 205 条；missing-cjk 0、unused 0 |
+
+## 1.10.0 测试版（build 78，未发布）
+
+在 build 76 的 iOS 15+ 现代界面基础上，补齐「语言选择」「清理日志」的自定义界面，增加仅 iOS 15+ 显示的「新 UI 风格」开关，并让 iPad 双列卡片底部齐平。
+
+### 改动
+
+- **核对 build 76 之后未构建的源码**：build 76 IPA 中还没有 `languageSheet` / `OPChoiceSheet` 语言选择改动，清理日志仍是系统 `UIAlertController`；本次保留语言选择改动并接入新面板，新增通用 `OPConfirmSheet` 替换清理日志确认。
+- **语言选择**：系统 ActionSheet 改为应用内选择面板；iOS 13+ 标题带浅色圆角地球图标，iOS 15+ 使用胶囊取消按钮和浅色选中行；保留跟随系统、简繁中文（台/港）、English、日本語、한국어，并新增副标题「切换后立即生效，不需要重启。」。
+- **清理日志**：系统 Alert 改为应用内确认卡片，显示警告图标、文件大小和不可恢复说明；红色「清理」主按钮、浅色「取消」。iOS 15+ 使用圆角、阴影和弹簧入场；正文区域可滚动、操作按钮固定，超大字号下按钮不会被挤出。
+- **iOS 12–14**：不显示「新 UI 风格」开关，视觉继续走经典分支；「语言」「清理日志」仍使用兼容的自定义面板（标题图标仅 iOS 13+ 有）。
+- **新 UI 风格开关（仅 iOS 15+）**：新增「设置」卡片和「新 UI 风格」开关，默认开启；切换后立即重建界面并记住选择。关闭后在 iOS 15+ 上恢复经典样式，语言选择和清理日志也回到系统弹窗；iOS 12–14 不显示该选项，继续使用应用内面板。
+- **iPad 双列底部对齐**：宽屏下左右两列改为显式列布局，列内最后一张卡片可拉伸，两列底部齐平；底部卡片内部加可伸缩留白，拉伸时内容仍贴顶。不强制逐行等高。
+- **文案**：新增 4 条文案（语言副标题、开关标题、开关说明、「3 · 设置」）；5 种语言各 205 条。
+- 版本：1.10.0 (78)。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| 编译 | iPad 本机 `sh build.sh`，0 warning；IPA 内 `Info.plist` 为 1.10.0 (78)；`-Wunguarded-availability` 无输出 |
+| 开关显示 | 设置卡片只在 `@available(iOS 15.0, *)` 分支创建；iOS 12–14 不出现该选项 |
+| 开关切换 | 测试钩子 `OP_TOGGLE_MODERN_UI=1` 实测：新 UI 开启 → 关闭 → 新进程仍为关闭 → 再开启；两种样式都正常渲染，底部对齐保持 |
+| 弹窗路径 | `OP_MODERN_UI=1`：语言为 `OPChoiceSheet`，清理日志为 `OPConfirmSheet`；`OP_MODERN_UI=0`：两者均为 `UIAlertController` |
+| iPad 布局 | 2 个示例文件和 8 个示例文件下，左右两列底部对齐；`preview/test110e_settings_ipad_zh.png`、`test110e_settings_off_ipad_zh.png` |
+| 语言选择 | `preview/test110e_language_ipad_zh.png`、`test110e_language_compact_zh.png` |
+| 清理日志 | `preview/test110e_confirm_ipad_zh.png`、`test110e_confirm_compact_zh.png`；大字号按钮固定、正文可滚动 |
+| 词条 | 5 种语言各 205 条；missing-cjk 0、unused 0；未发现占位符不一致 |
+
+## 1.10.0 测试版（build 76，未发布）
+
+在 iOS 15 及以上试验更现代的外观；iOS 12–14 保持原样，最低系统仍为 iOS 12.0。
+
+### 改动
+
+- **iOS 15+ 视觉**：分区标题图标使用浅色圆角底、卡片改为更圆润的 18pt 圆角、主/次操作按钮改为胶囊样式；次按钮改为浅色底，批量删除按钮在 iOS 15+ 为红色。
+- **iOS 15+ 列表与操作条**：文件列表每行增加浅色圆角文件和图标；多选底部操作条改为悬浮圆角条（最多 720pt 宽，左右 16pt、距安全区 8pt），滚动内容预留悬浮条高度。
+- **iPhone 上的系统 sheet**：iOS 15+ 时，关于、分享导入帮助、包名、压缩、检测、更新、下载这些自定义面板改用 `UISheetPresentationController`（page sheet、拖动条、可下拉关闭）。包名/压缩选择、关于、更新、检测默认以 large 停靠点打开；帮助与下载从 medium 停靠点打开，可上拉到 large。
+- **iPad**：继续使用按内容高度收紧的 form sheet；图标、按钮、卡片样式同样在 iOS 15+ 生效。
+- **iOS 15+ 动画**：模式切换的提示文字交叉淡入、处理卡片布局弹簧展开；日志展开/收起使用弹簧并淡入箭头；多选操作条滑入滑出与布局变化使用弹簧；胶囊按钮按下轻微缩放、松开回弹。开启「减弱动态效果」时跳过新增动画。
+- **iOS 15+ 布局**：卡片内边距 18pt、主页面堆叠间距 18pt、顶部/底部留白 20/32pt、iPad 双列间距 18pt；iOS 12–14 保持原有数值。
+- 处理核心、压缩预设、更新包 SHA-256 校验和 iOS 12–14 的界面代码未改。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| 编译 | iPad 本机 `sh build.sh`，0 warning；IPA 内 `Info.plist` 为 1.10.0 (76) |
+| 界面 | iPadOS 17.2 离屏预览通过：`preview/test110c_main_ipad.png`、`test110c_phone_full.png`、`test110c_select.png`；面板预览见 `test110b_bundle.png`、`test110b_compression.png`、`test110b_about.png`、`test110b_help.png` |
+| 动画 | 测试钩子 `OP_MODE=1`、`OP_TOGGLE_LOG=1`、`OP_SELECT=1` 运行后动画完成、布局正确，无崩溃 |
+| 大字号 | `OP_TEXT_SIZE=accessibility-xl` 预览通过：`preview/test110c_large_phone.png`、`test110c_select_large.png`、`test110b_large_bundle.png` |
+| 手机 sheet 分支 | 在 iPad 上强制走 iPhone 分支时系统 sheet 成功呈现（`presented sheet: OPChoiceSheet`）；离屏截图不包含模态窗口，原生 sheet 的实际外观需在 iPhone 上确认 |
+| 词条 | 5 种语言各 201 条；missing-cjk 0、unused 0；未发现占位符不一致 |
+
 ## 1.9.9（build 73，已发布）
 
 保持原有界面布局，只做底层优化，并新增「压缩预设」和「更新包 SHA-256 校验」。

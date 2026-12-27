@@ -22,8 +22,11 @@ echo "== compiling =="
 clang -target arm64-apple-ios12.0 \
       -isysroot "$SDK" \
       -fobjc-arc -O2 -Wall \
+      -Wl,-dead_strip \
       -I "$SRC/core" \
-      "$SRC/app/main.m" "$SRC/core/macho.c" "$SRC/core/zipipa.c" "$SRC/core/inject.c" \
+      "$SRC/app/main.m" "$SRC/app/OPShaderSupport.m" \
+      "$SRC/core/macho.c" "$SRC/core/zipipa.c" "$SRC/core/inject.c" \
+      "$SRC/core/material_probe.c" \
       -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore -framework ImageIO \
       -framework Security \
       $UTI_FLAGS \
@@ -39,12 +42,12 @@ ICONS="$SRC/app/icons"
 [ -f "$ICONS/icon_180.png" ] && cp "$ICONS/icon_180.png" "$BUNDLE/AppIcon60x60@3x.png"
 [ -f "$ICONS/icon_152.png" ] && cp "$ICONS/icon_152.png" "$BUNDLE/AppIcon76x76@2x~ipad.png"
 [ -f "$ICONS/icon_167.png" ] && cp "$ICONS/icon_167.png" "$BUNDLE/AppIcon83.5x83.5@2x~ipad.png"
-[ -f "$ICONS/icon_76.png" ]  && cp "$ICONS/icon_76.png"  "$BUNDLE/AppIcon76x76@1x~ipad.png"
+# iOS 12 能装的 iPad 都是 @2x，76x76@1x 无人引用；AppIcon1024 只用于 App Store 资料，
+# Info.plist 没有引用它，不打进安装包。
 [ -f "$ICONS/icon_40.png" ]  && cp "$ICONS/icon_40.png"  "$BUNDLE/AppIcon20x20@2x.png"
 [ -f "$ICONS/icon_58.png" ]  && cp "$ICONS/icon_58.png"  "$BUNDLE/AppIcon29x29@2x.png"
 [ -f "$ICONS/icon_87.png" ]  && cp "$ICONS/icon_87.png"  "$BUNDLE/AppIcon29x29@3x.png"
 [ -f "$ICONS/icon_80.png" ]  && cp "$ICONS/icon_80.png"  "$BUNDLE/AppIcon40x40@2x.png"
-[ -f "$ICONS/icon_1024.png" ] && cp "$ICONS/icon_1024.png" "$BUNDLE/AppIcon1024.png"
 [ -f "$ICONS/github.png" ] && cp "$ICONS/github.png" "$BUNDLE/GitHub.png"
 for d in "$SRC/app/lproj/"*.lproj; do [ -d "$d" ] && cp -R "$d" "$BUNDLE/"; done
 
@@ -65,6 +68,20 @@ for d in HyniSign libhynisloader HyniSwizzleFPS; do
     fi
 done
 
+echo "== strip =="
+STRIP=$(command -v llvm-strip 2>/dev/null || true)
+if [ -z "$STRIP" ]; then
+    for s in /usr/lib/llvm-*/bin/llvm-strip; do
+        if [ -x "$s" ]; then STRIP="$s"; break; fi
+    done
+fi
+if [ -n "$STRIP" ]; then
+    "$STRIP" --strip-all "$BUNDLE/OreUIPatcher"
+    echo "  stripped OreUIPatcher"
+else
+    echo "  warning: llvm-strip not found; binary left unstripped"
+fi
+
 echo "== signing (ad-hoc, for testing on jailbroken device) =="
 if command -v ldid >/dev/null 2>&1; then
     ldid -S "$BUNDLE/OreUIPatcher"
@@ -75,6 +92,6 @@ fi
 echo "== packaging =="
 cd "$OUT"
 rm -f "$SRC/OreUIPatcher.ipa"
-zip -qry "$SRC/OreUIPatcher.ipa" Payload
+zip -qry -9 "$SRC/OreUIPatcher.ipa" Payload
 echo "== done: $SRC/OreUIPatcher.ipa =="
 ls -la "$SRC/OreUIPatcher.ipa"

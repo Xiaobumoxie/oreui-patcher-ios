@@ -30,10 +30,11 @@
 | 定位函数 | 移植 `main.py` 的两套策略：`named-registration`（`getTechStackForScreen` 交叉引用）与 `LC_FUNCTION_STARTS-structural`（指令形状打分） |
 | 打补丁 | 写 `00 00 80 52 C0 03 5F D6`（`mov w0,#0; ret`） |
 | 注入（可选） | `core/inject.c`：在 load commands 后面追加 3 条 `LC_LOAD_DYLIB`，并把 `HyniSign / libhynisloader / HyniSwizzleFPS` 以 0755 写进 `.app` |
+| 光影加载（P0，可选） | 选择 `.mcpack` / `.zip`；读取目标 IPA 的 RenderDragon material 版本，校验 manifest/renderer/Metal；HynisLoader 仍按旧路径注入 `.app` 根目录（`@executable_path/libhynisloader.dylib`）；导出未签名 IPA + 已匹配版本的光影包 |
 | 重打包 | 逐 entry 拷贝，只有主程序重新 deflate；保留压缩方式、时间戳、属性、注释 |
 | 自校验 | 重新打开产物、在补丁偏移回读 8 字节比对，不一致就删掉输出 |
 
-**不做的事**：不砸壳（需要 DumpDecrypter 之类）、不签名。
+**不做的事**：不砸壳（需要 DumpDecrypter 之类）、不签名。P0 光影流程暂不做 `.material.bin` 跨版本自动转换。
 
 ## 2. 兼容性
 
@@ -45,17 +46,18 @@
 - **调试日志**：可开启、可分享（失败弹窗内也能直接发）、可清理
 - **分区标题图标**：五个主要分区在 iOS 13+ 用 SF Symbols 图标，不再叠加编号；iOS 12 保留「N · 标题」文字
 - **启动检查更新 / 应用内下载更新**：读取 GitHub Releases 最新版本，有新版弹更新日志；点「更新」后在 App 内下载 IPA（显示进度、可取消）。若当前 App 是通过 TrollStore 安装的，下载完成后自动交给 TrollStore 安装；否则自动打开系统分享面板，让你选择 ESign / Feather / AltStore 等签名软件重签安装。更新面板会显示检测到的安装方式；下载后会校验 ZIP、Info.plist、版本号和 GitHub 提供的 SHA-256 摘要（没有摘要时沿用原有校验）；安装新版本后首次启动会自动清理下载好的更新包
-- **检测能否处理**：处理前可点「检测能否处理」：只解包主程序并定位 `getTechStackForScreen`，不写补丁、不生成产物；用可滚动的结果面板显示版本、包名、定位方式、偏移、特征（与「关于」面板同风格），可直接「开始处理」或「关闭」。进度条使用系统动画平滑推进，检测完成后会复位，不会残留；已经处理过的包会直接提示，不会重复处理
+- **检测能否处理**：处理前可点「检测能否处理」，检测内容按当前模式变化：`仅去 OreUI`、或没有选光影包的 `去 OreUI + 注入` 检测 `getTechStackForScreen`；`仅光影` 与带光影包的 `去 OreUI + 注入` 改为检查 RenderDragon/material 版本、HynisLoader 和光影包校验结果，不再错误地显示 OreUI 定位信息。结果面板可滚动，显示目标版本、material 版本、光影包统计或失败原因，可直接「开始处理」或「关闭」；只有检查通过才显示「开始处理」
 - **处理中可取消**：长时间处理时右上角出现「取消」，屏幕保持常亮，避免自动锁屏；批量处理也能中途取消
 - **磁盘空间检查**：开始前确认「源包 + 解出的主程序 + 64 MB」的空间，不够会直接提示所需和可用容量
 - **中断不留坏包**：产物先写 `.partial`，校验通过后才改成正式文件名；取消或进程被杀不会在列表里留下半成品
 - **导入不重复复制**：从「文件」选择 IPA 后直接移动到 App 目录；从其他 App 分享进来仍走复制 + Inbox 兜底
-- **时间信息**：处理中显示当前步骤、已用时间和预计剩余时间；解包与重打包按字节推进进度，进度变快时预计剩余立即缩短、变慢时平滑；批量处理按整批显示进度
+- **时间信息**：处理中显示当前步骤、已用时间和预计剩余时间；阶段进度按主程序/entry 数据量、压缩档位和包结构动态分配，解包、重写主程序、复制 entry 都按字节推进，批量处理按 IPA 文件大小加权；预计剩余随进度更新，变快立即缩短、变慢平滑
 - **压缩预设**：处理页可选择「快速 / 标准 / 更小」三种压缩档位，分别对应不同的处理速度和产物体积
+- **iOS 15+ 新样式**：iOS 15 及以上启用浅色圆角分区图标、文件行文件图标、悬浮圆角多选操作条、更圆润的卡片、胶囊样式的操作按钮和更宽松的间距；iPhone 上的「关于」「帮助」「包名」「压缩」等面板改用系统 sheet（拖动条、可下拉关闭）；模式切换、日志展开、多选操作条使用弹簧动画，按钮带按压回弹；iPad 双列卡片底部对齐。iOS 15+ 的「设置」卡片提供「新 UI 风格」开关，关闭后立即恢复经典样式（语言/清理日志也回到系统弹窗）。iOS 12–14 保持旧样式且不显示该开关，但「语言」「清理日志」仍使用应用内自定义面板
 - **无障碍**：VoiceOver 能读出分区/设置/链接行的标签，文件行提供「分享 / 删除」自定义操作；
   处理进度在 25% / 50% / 75% 和完成、取消时播报，进度条提供百分比数值；
   超大字号时自动改为单列，模式选择改为可换行按钮；开启「减弱动态效果」时取消滑动和展开动画
-- **上次模式会记住**：处理模式（仅去 OreUI / 去 OreUI + 注入）会在下次启动时恢复
+- **上次模式会记住**：处理模式（仅去 OreUI / 去 OreUI + 注入 / 仅光影）会在下次启动时恢复
 - **系统 API 适配**：iOS 14+ 的文档选择器使用 UTType 新 API，iOS 12/13 自动回退旧接口；
   iOS 13+ 的语言按钮使用 SF Symbol 地球图标，iOS 12 回退「文A」
 
@@ -110,11 +112,13 @@ SDK=/path/to/iPhoneOS.sdk OUT=/tmp/build sh build.sh
 
 ```bash
 clang -target arm64-apple-ios12.0 -isysroot "$SDK" -fobjc-arc -O2 \
-      app/main.m core/macho.c core/zipipa.c \
+      -Wl,-dead_strip app/main.m core/macho.c core/zipipa.c core/inject.c \
       -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore \
       -framework ImageIO -framework Security -lz \
       -o "Payload/OreUI Patcher.app/OreUIPatcher"
 ```
+
+`build.sh` 还会调用可用的 `llvm-strip --strip-all`（签名前执行），并用 `zip -9` 打包；不打包 `Info.plist` 未引用的 `AppIcon1024.png` 和只给非视网膜 iPad 用的 `AppIcon76x76@1x~ipad.png`。
 
 在 macOS 上用 Xcode 的 iPhoneOS SDK 同样可以编译（不需要 Xcode 工程，纯命令行）。
 
@@ -138,8 +142,13 @@ clang -target arm64-apple-ios12.0 -isysroot "$SDK" -fobjc-arc -O2 \
      `HyniSign` 会 hook `SecItemAdd/CopyMatching/Update/Delete`、`SecKeyCreateRandomKey/GeneratePair`，
      把签名/钥匙串校验「脱敏」，这样**不用巨魔、只用证书重签也能登录 Xbox 账户**；
      `libhynisloader` 负责装载资源包，`HyniSwizzleFPS` 解帧率上限。
+   - **仅光影**：保留 OreUI，只注入 `libhynisloader`；选择的 `.mcpack` / `.zip` 会先校验目标 material 版本和 iOS Metal，再导出为 `*_ios_<版本>.mcpack`。P0 只接受版本已经匹配的光影包，不做自动转换。
+   - “去 OreUI + 注入”如果同时选择光影包，就是“去 OreUI + 光影”；也会校验并导出光影包。
+   - **光影包**一行在“去 OreUI + 注入”和“仅光影”模式显示；点它选择 `.mcpack` / `.zip`，再点一次可更换/移除。
 3. 点「开始处理」，进度条走完会生成产物；处理中可点右上角「取消」；不需要的包在列表里**左滑 → 删除**即可清掉
 4. 产物出现在列表里后，**左滑 / 长按 → 分享**，用你的证书给**这个产物**签一次名再安装
+
+> 光影包（P0）：只校验 Android GLSL/ESSL 与 iOS Metal 平台、`manifest.json`、`renderer/` 和 material 版本；目标版本 material 与包不一致时会直接报错。App 无法直接写入 Minecraft 沙盒，因此采用方案 B：把导出的 `.mcpack` 导入 Minecraft，在 Global Resource Packs 中启用，再安装重签后的 IPA。HynisLoader 使用 App 内已有的 1.4.3 二进制，注入路径仍是旧的 `.app` 根目录，不新增 `Frameworks/` 路径。
 
 > 注入模式要求主程序头部有足够空闲空间（正常 Minecraft 包有 40 KB 左右）；
 > 空间不够会直接报错而不是硬改。产物里 3 个 dylib 都已放进 `.app` 并带上 0755 权限，
