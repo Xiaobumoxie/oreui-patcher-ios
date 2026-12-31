@@ -2,6 +2,16 @@
 
 环境：iPad · iPadOS 17.2 · roothide（越狱）· clang 14.0.0 · iPhoneOS16.5 SDK · 全流程在 iPad 本机完成。
 
+## 1.10.1（build 86，正式版）
+
+- 版本：1.10.1 (build 86)；界面、关于面板、调试卡片和诊断日志只显示版本号与构建号，不含测试标记。
+- 新 UI：仅 iOS 14.0+ 显示并默认开启「新 UI 风格」；宽屏双栏不再强制等高；设置/调试/鸣谢按内容自然高度；IPA 列表限高并在卡片内滚动；GitHub/成品包入口统一收在资源卡片；单选圆环与多选复选框统一为 20pt 自绘控件；未选择 IPA 时底部主操作条向下滑出隐藏；版本徽章与说明文字提高可读性。
+- 经典 UI：iPad、横屏和 iPhone Duo 展开态使用经典双栏（资源在辅助列），iPhone 竖屏使用单列；语言与清理日志使用系统 `UIAlertController`；关于、帮助和检测面板使用分组背景、普通文本滚动和标准按钮。
+- 辅助功能：VoiceOver 区分单选/多选、已选/已勾选状态；交互热区不小于 44pt；支持动态字体、增强对比度、减弱动态效果和 Button Shapes。
+- 兼容：部署目标 iOS 12.0；iOS 13/14/15 API 均有可用性判断和降级实现。
+- 验证：`sh build.sh` 无警告；iOS 12 可用性检查无警告；`selftest`、`updateparsetest`、`settingsmigrationtest` 通过；成品 IPA 内 `Info.plist` 为 1.10.1 (86)，可执行文件和语言资源不含测试标记。
+- 发布包：`OreUI-Patcher-1.10.1.ipa`（592,142 字节，SHA-256 `127ea36995f48977167040733f050c8779ef3e4de606f8485d0b4f1bfd021ee5`）。
+
 ## 1.10.0（build 83，P1：material v26 解析/写入与自动转换，已发布）
 
 在 `core/material_convert.{c,h}` 用 C 实现 RenderDragon material 的完整解析、写入和目标版本转换；光影包校验/导出接入自动转换。

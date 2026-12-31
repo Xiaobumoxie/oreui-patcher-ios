@@ -17,6 +17,7 @@
 #include <stdatomic.h>
 #include <string.h>
 #include <stdlib.h>
+#include <sys/utsname.h>
 
 #include "macho.h"
 #include "inject.h"
@@ -31,6 +32,10 @@ extern OPSecTaskRef SecTaskCreateFromSelf(CFAllocatorRef allocator);
 extern CFTypeRef SecTaskCopyValueForEntitlement(OPSecTaskRef task, CFStringRef entitlement, CFErrorRef *error);
 
 static const uint8_t kPatchBytes[8] = {0x00, 0x00, 0x80, 0x52, 0xC0, 0x03, 0x5F, 0xD6};
+
+static const NSInteger OPInjectModeIndex = 1;
+static const NSInteger OPShaderModeIndex = 2;
+
 
 /* 处理中可随时取消；主线程发出请求，后台引擎在各阶段检查。 */
 static _Atomic int gOPCancelRequested = 0;
@@ -74,8 +79,15 @@ static UIColor *OPLabelColor(void)
 
 static UIColor *OPSecondaryLabelColor(void)
 {
-    if (@available(iOS 13.0, *)) return [UIColor secondaryLabelColor];
-    return [UIColor colorWithWhite:0.42f alpha:1.0f];
+    BOOL high = UIAccessibilityDarkerSystemColorsEnabled();
+    if (@available(iOS 13.0, *)) {
+        return [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
+            BOOL dark = (tc.userInterfaceStyle == UIUserInterfaceStyleDark);
+            if (dark) return [UIColor colorWithWhite:(high ? 0.96f : 0.82f) alpha:1.0f];
+            return [UIColor colorWithWhite:(high ? 0.20f : 0.32f) alpha:1.0f];
+        }];
+    }
+    return [UIColor colorWithWhite:(high ? 0.20f : 0.32f) alpha:1.0f];
 }
 
 static UIColor *OPAccentColor(void)
@@ -88,6 +100,18 @@ static UIColor *OPRedColor(void)
 {
     if (@available(iOS 13.0, *)) return [UIColor systemRedColor];
     return [UIColor colorWithRed:1.0f green:0.231f blue:0.188f alpha:1.0f];
+}
+
+static UIColor *OPSeparatorColor(void)
+{
+    if (@available(iOS 13.0, *)) return [UIColor separatorColor];
+    return [UIColor colorWithWhite:0.78f alpha:1.0f];
+}
+
+static UIColor *OPProgressTrackColor(void)
+{
+    if (@available(iOS 13.0, *)) return [UIColor tertiarySystemFillColor];
+    return [UIColor colorWithWhite:0.90f alpha:1.0f];
 }
 
 static UIFont *OPmonoFont(CGFloat size)
@@ -121,28 +145,45 @@ static BOOL OPReduceMotionEnabled(void)
     return UIAccessibilityIsReduceMotionEnabled();
 }
 
-static NSString *const kOPModernUIStyleKey = @"OPUseModernUI";
-
-/* iOS 15+ 的现代外观可以单独关闭；老系统一律走经典分支。 */
-static BOOL OPModernUIEnabled(void)
+static BOOL OPIncreaseContrastEnabled(void)
 {
-    if (@available(iOS 15.0, *)) {
-        const char *env = getenv("OP_MODERN_UI");
-        if (env && *env) return atoi(env) != 0;
-        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-        if ([[defaults objectForKey:kOPModernUIStyleKey] isKindOfClass:[NSNumber class]]) {
-            return [defaults boolForKey:kOPModernUIStyleKey];
-        }
-        return YES;
-    }
+    return UIAccessibilityDarkerSystemColorsEnabled();
+}
+
+static BOOL OPButtonShapesEnabled(void)
+{
+    if (@available(iOS 14.0, *)) return UIAccessibilityButtonShapesEnabled();
     return NO;
 }
 
-/* iOS 15+ 关闭新 UI 时连语言/清理日志也回到系统弹窗；老系统没有这个开关，继续用应用内面板。 */
+static NSString *const kOPModernUIStyleKey = @"OPUseModernUI";
+
+/* 新 UI 只服务 iOS 14+；iOS 14 以前强制经典样式，不显示开关。 */
+static BOOL OPSupportsNewUIStyle(void)
+{
+    /* 本机自测钩子：在 iOS 14+ 上模拟 iOS 13 的强制经典分支。 */
+    if (getenv("OP_FORCE_LEGACY_UI_OS")) return NO;
+    if (@available(iOS 14.0, *)) return YES;
+    return NO;
+}
+
+static BOOL OPModernUIEnabled(void)
+{
+    /* 即使旧持久化数据里是 true，iOS 14 以前也强制关闭。 */
+    if (!OPSupportsNewUIStyle()) return NO;
+    const char *env = getenv("OP_MODERN_UI");
+    if (env && *env) return atoi(env) != 0;
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    if ([[defaults objectForKey:kOPModernUIStyleKey] isKindOfClass:[NSNumber class]]) {
+        return [defaults boolForKey:kOPModernUIStyleKey];
+    }
+    return YES;
+}
+
+/* 关闭新 UI 时，语言和清理日志也回到系统弹窗；打开时使用应用内面板。 */
 static BOOL OPUseNewDialogs(void)
 {
-    if (@available(iOS 15.0, *)) return OPModernUIEnabled();
-    return YES;
+    return OPModernUIEnabled();
 }
 
 static void OPAnimateIOSS15(NSTimeInterval duration15, NSTimeInterval durationLegacy,
@@ -150,7 +191,14 @@ static void OPAnimateIOSS15(NSTimeInterval duration15, NSTimeInterval durationLe
                             void (^animations)(void), void (^completion)(BOOL))
 {
     if (!animations) return;
-    if (OPModernUIEnabled()) {
+    if (OPReduceMotionEnabled()) {
+        [UIView animateWithDuration:durationLegacy
+                              delay:0
+                            options:(legacyOptions | UIViewAnimationOptionBeginFromCurrentState |
+                                     UIViewAnimationOptionAllowUserInteraction)
+                         animations:animations
+                         completion:completion];
+    } else if (OPModernUIEnabled()) {
         [UIView animateWithDuration:duration15
                               delay:0
              usingSpringWithDamping:0.86
@@ -255,6 +303,72 @@ static NSString *OPF(NSString *zhFmt, ...)
     return s;
 }
 
+/* ---------------- build / device helpers ---------------- */
+
+static NSString *OPAppVersionDisplayString(void)
+{
+    NSDictionary *info = [[NSBundle mainBundle] infoDictionary];
+    return [NSString stringWithFormat:@"%@ (%@)",
+            info[@"CFBundleShortVersionString"] ?: @"?",
+            info[@"CFBundleVersion"] ?: @"?"];
+}
+
+static NSString *OPDeviceModelIdentifier(void)
+{
+    struct utsname u;
+    if (uname(&u) == 0 && u.machine[0]) {
+        return [NSString stringWithUTF8String:u.machine] ?: @"?";
+    }
+    return @"?";
+}
+
+static NSString *OPDeviceKind(void)
+{
+    UIDevice *d = [UIDevice currentDevice];
+    NSString *model = d.model ?: @"";
+    if ([model hasPrefix:@"iPad"]) return @"iPad";
+    if ([model hasPrefix:@"iPhone"]) {
+        if (CGRectGetWidth([UIScreen mainScreen].bounds) >= 600.0) {
+            return @"iPhone（宽屏/折叠展开）";
+        }
+        return @"iPhone";
+    }
+    if ([model hasPrefix:@"iPod"]) return @"iPod";
+    return model.length ? model : @"Unknown";
+}
+
+static NSString *OPModeDisplayName(NSInteger mode)
+{
+    if (mode == OPInjectModeIndex) return T(@"去 OreUI + 注入");
+    if (mode == OPShaderModeIndex) return T(@"仅光影");
+    return T(@"仅去 OreUI");
+}
+
+/* 1.10.1 只新增/补全默认值，不覆盖用户已有的风格、调试、模式、包名、压缩等设置。 */
+static void OPMigrateSettingsIfNeeded(void)
+{
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    NSInteger schema = [d integerForKey:@"OPSettingsSchemaVersion"];
+    if (schema < 1) {
+        if ([d objectForKey:kOPModernUIStyleKey] == nil) {
+            [d setBool:YES forKey:kOPModernUIStyleKey];
+        }
+        if ([d objectForKey:@"OPDebugEnabled"] == nil) {
+            [d setBool:NO forKey:@"OPDebugEnabled"];
+        }
+        if ([d objectForKey:@"OPLastMode"] == nil) {
+            [d setInteger:0 forKey:@"OPLastMode"];
+        }
+        if ([d objectForKey:@"OPCompressionLevel"] == nil) {
+            [d setInteger:6 forKey:@"OPCompressionLevel"];
+        }
+        [d setInteger:1 forKey:@"OPSettingsSchemaVersion"];
+    }
+    NSString *shortVersion = [[NSBundle mainBundle] infoDictionary][@"CFBundleShortVersionString"];
+    if (shortVersion.length) [d setObject:shortVersion forKey:@"OPLastVersion"];
+    [d synchronize];
+}
+
 /* ---------------- debug log ---------------- */
 
 static BOOL gOPDebugOn = NO;
@@ -356,27 +470,35 @@ static void OPInstallExceptionLogger(void)
 
 static NSString *OPEnvironmentSummary(void)
 {
-    NSDictionary *info = [[NSBundle mainBundle] infoDictionary];
     UIDevice *dev = [UIDevice currentDevice];
     CGRect screen = [UIScreen mainScreen].bounds;
     NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfFileSystemForPath:NSHomeDirectory() error:NULL];
     unsigned long long total = [attrs[NSFileSystemSize] unsignedLongLongValue];
     NSString *bundlePath = [[NSBundle mainBundle] bundlePath] ?: @"?";
     NSString *docsPath = OPDocumentsPath();
+    NSInteger mode = [[NSUserDefaults standardUserDefaults] integerForKey:@"OPLastMode"];
+    if (mode < 0 || mode > OPShaderModeIndex) mode = 0;
     return [NSString stringWithFormat:
-        @"%@ %@ (%@) · %@ %@ · 屏幕 %.0fx%.0f @%.0fx\n"
+        @"%@ · 设备 %@（%@）· %@ %@ · 屏幕 %.0fx%.0f @%.0fx\n"
+         "界面风格=%@ · 新 UI 开关=%@ · 强制经典=%d · 处理模式=%@ · 调试日志=%@\n"
          "bundle=%s\n"
          "docs=%s\n"
-         "磁盘 可用 %.1f GB / 共 %.1f GB · 进程 %.0f MB · 语言 %@ · 低电量 %@",
-        info[@"CFBundleName"] ?: @"OreUI Patcher",
-        info[@"CFBundleShortVersionString"] ?: @"?", info[@"CFBundleVersion"] ?: @"?",
+         "磁盘 可用 %.1f GB / 共 %.1f GB · 进程 %.0f MB · 语言 %@ · 低电量 %@ · 设置格式 %ld",
+        OPAppVersionDisplayString(),
+        OPDeviceKind(), OPDeviceModelIdentifier(),
         dev.systemName, dev.systemVersion,
         screen.size.width, screen.size.height, [UIScreen mainScreen].scale,
+        OPModernUIEnabled() ? @"新 UI" : @"经典",
+        OPSupportsNewUIStyle() ? @"显示" : @"隐藏（iOS<14）",
+        (int)!OPSupportsNewUIStyle(),
+        OPModeDisplayName(mode),
+        [[NSUserDefaults standardUserDefaults] boolForKey:@"OPDebugEnabled"] ? @"开" : @"关",
         [bundlePath UTF8String],
         [docsPath UTF8String],
         (double)OPFreeDiskBytes() / 1073741824.0, (double)total / 1073741824.0,
         OPResidentMB(), OPResolvedLang(),
-        [NSProcessInfo processInfo].lowPowerModeEnabled ? @"是" : @"否"];
+        [NSProcessInfo processInfo].lowPowerModeEnabled ? @"是" : @"否",
+        (long)[[NSUserDefaults standardUserDefaults] integerForKey:@"OPSettingsSchemaVersion"]];
 }
 /* 「用…打开 / 分享」进来的文件会被 iOS 先放进 Documents/Inbox，
    我们用完（复制到 Documents）后要把这份原件清掉，否则会一直躺着占空间。 */
@@ -453,47 +575,259 @@ static UILabel *OPLabel(NSString *text, UIFont *font, UIColor *color)
     return l;
 }
 
-/* 分区标题：iOS 13+ 用 SF Symbol 图标，iOS 12 回退成 "N · 标题" */
+static void OPStrokePath(UIBezierPath *path, CGFloat width)
+{
+    path.lineWidth = width;
+    [path stroke];
+}
+
+/* iOS 12 没有 SF Symbols：这里用 Core Graphics 画同义的矢量降级图标。 */
+static UIImage *OPFallbackIconImage(NSString *symbol, CGFloat pt, UIColor *tint)
+{
+    CGFloat side = MAX(pt, 16.0);
+    UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+    fmt.opaque = NO;
+    UIGraphicsImageRenderer *renderer =
+        [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(side, side) format:fmt];
+    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        CGContextRef gc = ctx.CGContext;
+        CGFloat s = side / 24.0;
+        [tint setStroke];
+        [tint setFill];
+        CGContextSetLineWidth(gc, MAX(1.2, 1.9 * s));
+        CGContextSetLineCap(gc, kCGLineCapRound);
+        CGContextSetLineJoin(gc, kCGLineJoinRound);
+
+        if ([symbol isEqualToString:@"doc.fill"]) {
+            UIBezierPath *p = [UIBezierPath bezierPath];
+            [p moveToPoint:CGPointMake(6*s, 3*s)];
+            [p addLineToPoint:CGPointMake(14*s, 3*s)];
+            [p addLineToPoint:CGPointMake(19*s, 8*s)];
+            [p addLineToPoint:CGPointMake(19*s, 21*s)];
+            [p addLineToPoint:CGPointMake(6*s, 21*s)];
+            [p closePath];
+            [p fill];
+            UIBezierPath *fold = [UIBezierPath bezierPath];
+            [fold moveToPoint:CGPointMake(14*s, 3*s)];
+            [fold addLineToPoint:CGPointMake(14*s, 8*s)];
+            [fold addLineToPoint:CGPointMake(19*s, 8*s)];
+            fold.lineWidth = MAX(1.0, 1.3*s);
+            [[tint colorWithAlphaComponent:0.35] setStroke];
+            OPStrokePath(fold, MAX(1.0, 1.3*s));
+        } else if ([symbol isEqualToString:@"heart.fill"]) {
+            UIBezierPath *p = [UIBezierPath bezierPath];
+            [p moveToPoint:CGPointMake(12*s, 21*s)];
+            [p addCurveToPoint:CGPointMake(3*s, 9*s)
+                  controlPoint1:CGPointMake(8*s, 18*s)
+                  controlPoint2:CGPointMake(3*s, 14*s)];
+            [p addCurveToPoint:CGPointMake(12*s, 7*s)
+                  controlPoint1:CGPointMake(3*s, 4*s)
+                  controlPoint2:CGPointMake(9*s, 3*s)];
+            [p addCurveToPoint:CGPointMake(21*s, 9*s)
+                  controlPoint1:CGPointMake(15*s, 3*s)
+                  controlPoint2:CGPointMake(21*s, 4*s)];
+            [p addCurveToPoint:CGPointMake(12*s, 21*s)
+                  controlPoint1:CGPointMake(21*s, 14*s)
+                  controlPoint2:CGPointMake(16*s, 18*s)];
+            [p closePath];
+            [p fill];
+        } else if ([symbol isEqualToString:@"square.and.arrow.down"] ||
+                   [symbol isEqualToString:@"square.and.arrow.up"]) {
+            BOOL down = [symbol hasSuffix:@"down"];
+            UIBezierPath *tray = [UIBezierPath bezierPath];
+            [tray moveToPoint:CGPointMake(4*s, 14*s)];
+            [tray addLineToPoint:CGPointMake(4*s, 20*s)];
+            [tray addLineToPoint:CGPointMake(20*s, 20*s)];
+            [tray addLineToPoint:CGPointMake(20*s, 14*s)];
+            OPStrokePath(tray, MAX(1.2, 1.9*s));
+            UIBezierPath *arrow = [UIBezierPath bezierPath];
+            if (down) {
+                [arrow moveToPoint:CGPointMake(12*s, 4*s)];
+                [arrow addLineToPoint:CGPointMake(12*s, 15*s)];
+                [arrow moveToPoint:CGPointMake(8*s, 11*s)];
+                [arrow addLineToPoint:CGPointMake(12*s, 15*s)];
+                [arrow addLineToPoint:CGPointMake(16*s, 11*s)];
+            } else {
+                [arrow moveToPoint:CGPointMake(12*s, 18*s)];
+                [arrow addLineToPoint:CGPointMake(12*s, 7*s)];
+                [arrow moveToPoint:CGPointMake(8*s, 11*s)];
+                [arrow addLineToPoint:CGPointMake(12*s, 7*s)];
+                [arrow addLineToPoint:CGPointMake(16*s, 11*s)];
+            }
+            OPStrokePath(arrow, MAX(1.2, 1.9*s));
+        } else if ([symbol isEqualToString:@"info.circle"]) {
+            OPStrokePath([UIBezierPath bezierPathWithOvalInRect:CGRectMake(3*s, 3*s, 18*s, 18*s)],
+                         MAX(1.2, 1.9*s));
+            UIBezierPath *dot = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(11*s, 6*s, 2*s, 2*s)];
+            [dot fill];
+            UIBezierPath *line = [UIBezierPath bezierPath];
+            [line moveToPoint:CGPointMake(12*s, 11*s)];
+            [line addLineToPoint:CGPointMake(12*s, 17*s)];
+            OPStrokePath(line, MAX(1.2, 1.9*s));
+        } else if ([symbol isEqualToString:@"globe"]) {
+            OPStrokePath([UIBezierPath bezierPathWithOvalInRect:CGRectMake(3*s, 3*s, 18*s, 18*s)],
+                         MAX(1.2, 1.9*s));
+            OPStrokePath([UIBezierPath bezierPathWithOvalInRect:CGRectMake(7*s, 3*s, 10*s, 18*s)],
+                         MAX(1.2, 1.9*s));
+            UIBezierPath *eq = [UIBezierPath bezierPath];
+            [eq moveToPoint:CGPointMake(3*s, 12*s)];
+            [eq addLineToPoint:CGPointMake(21*s, 12*s)];
+            OPStrokePath(eq, MAX(1.2, 1.9*s));
+        } else if ([symbol isEqualToString:@"trash"] || [symbol isEqualToString:@"trash.fill"]) {
+            UIBezierPath *lid = [UIBezierPath bezierPath];
+            [lid moveToPoint:CGPointMake(4*s, 7*s)];
+            [lid addLineToPoint:CGPointMake(20*s, 7*s)];
+            [lid moveToPoint:CGPointMake(9*s, 7*s)];
+            [lid addLineToPoint:CGPointMake(10*s, 4*s)];
+            [lid addLineToPoint:CGPointMake(14*s, 4*s)];
+            [lid addLineToPoint:CGPointMake(15*s, 7*s)];
+            OPStrokePath(lid, MAX(1.2, 1.9*s));
+            UIBezierPath *body = [UIBezierPath bezierPath];
+            [body moveToPoint:CGPointMake(6*s, 9*s)];
+            [body addLineToPoint:CGPointMake(7*s, 21*s)];
+            [body addLineToPoint:CGPointMake(17*s, 21*s)];
+            [body addLineToPoint:CGPointMake(18*s, 9*s)];
+            [body closePath];
+            if ([symbol hasSuffix:@"fill"]) [body fill];
+            else OPStrokePath(body, MAX(1.2, 1.9*s));
+        } else if ([symbol isEqualToString:@"archivebox.fill"]) {
+            UIBezierPath *box = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(3*s, 8*s, 18*s, 13*s)
+                                                               cornerRadius:2*s];
+            [box fill];
+            UIBezierPath *seam = [UIBezierPath bezierPath];
+            [seam moveToPoint:CGPointMake(3*s, 13*s)];
+            [seam addLineToPoint:CGPointMake(21*s, 13*s)];
+            [seam moveToPoint:CGPointMake(8*s, 8*s)];
+            [seam addLineToPoint:CGPointMake(8*s, 5*s)];
+            [seam addLineToPoint:CGPointMake(16*s, 5*s)];
+            [seam addLineToPoint:CGPointMake(16*s, 8*s)];
+            [[tint colorWithAlphaComponent:0.35] setStroke];
+            OPStrokePath(seam, MAX(1.2, 1.9*s));
+        } else if ([symbol isEqualToString:@"shippingbox.fill"]) {
+            UIBezierPath *top = [UIBezierPath bezierPath];
+            [top moveToPoint:CGPointMake(3*s, 8*s)];
+            [top addLineToPoint:CGPointMake(12*s, 3*s)];
+            [top addLineToPoint:CGPointMake(21*s, 8*s)];
+            [top addLineToPoint:CGPointMake(12*s, 13*s)];
+            [top closePath];
+            UIBezierPath *left = [UIBezierPath bezierPath];
+            [left moveToPoint:CGPointMake(3*s, 8*s)];
+            [left addLineToPoint:CGPointMake(12*s, 13*s)];
+            [left addLineToPoint:CGPointMake(12*s, 22*s)];
+            [left addLineToPoint:CGPointMake(3*s, 17*s)];
+            [left closePath];
+            UIBezierPath *right = [UIBezierPath bezierPath];
+            [right moveToPoint:CGPointMake(21*s, 8*s)];
+            [right addLineToPoint:CGPointMake(12*s, 13*s)];
+            [right addLineToPoint:CGPointMake(12*s, 22*s)];
+            [right addLineToPoint:CGPointMake(21*s, 17*s)];
+            [right closePath];
+            [top fill];
+            [[tint colorWithAlphaComponent:0.75] setFill];
+            [left fill];
+            [[tint colorWithAlphaComponent:0.55] setFill];
+            [right fill];
+        } else if ([symbol isEqualToString:@"slider.horizontal.3"]) {
+            for (NSNumber *number in @[@6.0, @12.0, @18.0]) {
+                CGFloat y = number.doubleValue;
+                UIBezierPath *line = [UIBezierPath bezierPath];
+                [line moveToPoint:CGPointMake(3*s, y*s)];
+                [line addLineToPoint:CGPointMake(21*s, y*s)];
+                OPStrokePath(line, MAX(1.2, 1.9*s));
+            }
+            NSArray<NSNumber *> *knobs = @[@9.0, @15.0, @7.0];
+            for (NSUInteger i = 0; i < 3; i++) {
+                CGFloat y = (i == 0 ? 6.0 : i == 1 ? 12.0 : 18.0);
+                CGFloat x = knobs[i].doubleValue;
+                [[UIBezierPath bezierPathWithOvalInRect:CGRectMake((x - 2.0)*s, (y - 2.0)*s, 4*s, 4*s)] fill];
+            }
+        } else if ([symbol isEqualToString:@"wand.and.stars"]) {
+            UIBezierPath *wand = [UIBezierPath bezierPath];
+            [wand moveToPoint:CGPointMake(4*s, 20*s)];
+            [wand addLineToPoint:CGPointMake(16*s, 8*s)];
+            OPStrokePath(wand, MAX(1.2, 1.9*s));
+            for (NSValue *v in @[[NSValue valueWithCGPoint:CGPointMake(18, 4)],
+                                 [NSValue valueWithCGPoint:CGPointMake(6, 5)],
+                                 [NSValue valueWithCGPoint:CGPointMake(20, 15)]]) {
+                CGPoint c = v.CGPointValue;
+                UIBezierPath *star = [UIBezierPath bezierPath];
+                [star moveToPoint:CGPointMake(c.x*s, (c.y - 2.5)*s)];
+                [star addLineToPoint:CGPointMake((c.x + 1.5)*s, c.y*s)];
+                [star addLineToPoint:CGPointMake(c.x*s, (c.y + 2.5)*s)];
+                [star addLineToPoint:CGPointMake((c.x - 1.5)*s, c.y*s)];
+                [star closePath];
+                [star fill];
+            }
+        } else if ([symbol isEqualToString:@"ladybug.fill"]) {
+            UIBezierPath *body = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(5*s, 8*s, 14*s, 13*s)];
+            [body fill];
+            [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(8*s, 3*s, 8*s, 6*s)] fill];
+            CGContextSetBlendMode(gc, kCGBlendModeClear);
+            [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(9*s, 11*s, 3*s, 3*s)] fill];
+            [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(13*s, 15*s, 3*s, 3*s)] fill];
+            [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(12*s, 9*s, 3*s, 3*s)] fill];
+            CGContextSetBlendMode(gc, kCGBlendModeNormal);
+        } else {
+            OPStrokePath([UIBezierPath bezierPathWithOvalInRect:CGRectMake(3*s, 3*s, 18*s, 18*s)],
+                         MAX(1.2, 1.9*s));
+            [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(10*s, 10*s, 4*s, 4*s)] fill];
+        }
+    }];
+}
+
+static UIImage *OPIconImage(NSString *symbol, CGFloat pt, UIColor *tint)
+{
+    if (symbol.length == 0) return nil;
+    if (getenv("OP_FALLBACK_ICONS")) return OPFallbackIconImage(symbol, pt, tint);
+    if (@available(iOS 13.0, *)) {
+        UIImageSymbolConfiguration *cfg =
+            [UIImageSymbolConfiguration configurationWithPointSize:pt
+                                                            weight:UIImageSymbolWeightSemibold];
+        UIImage *img = [UIImage systemImageNamed:symbol withConfiguration:cfg];
+        if (img) {
+            UIImage *tinted = [img imageWithTintColor:tint
+                                       renderingMode:UIImageRenderingModeAlwaysOriginal];
+            return tinted ?: img;
+        }
+    }
+    return OPFallbackIconImage(symbol, pt, tint);
+}
+
+/* 分区标题：iOS 13+ 用 SF Symbol；更早系统或缺失时使用矢量降级图标。 */
 static UIImage *OPSectionIcon(NSString *symbol)
 {
-    if (@available(iOS 13.0, *)) {
-        CGFloat pt = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleHeadline]
-                      scaledValueForValue:17.0];
-        UIImageSymbolConfiguration *cfg =
-            [UIImageSymbolConfiguration configurationWithPointSize:pt weight:UIImageSymbolWeightSemibold];
-        UIImage *img = [UIImage systemImageNamed:symbol withConfiguration:cfg];
-        if (!img) return nil;
-        UIImage *tinted = [img imageWithTintColor:OPAccentColor()
-                                  renderingMode:UIImageRenderingModeAlwaysOriginal];
-        if (OPModernUIEnabled()) {
-            CGFloat side = MAX(28.0, ceil(pt) + 14.0);
-            UIGraphicsImageRenderer *renderer =
-                [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(side, side)];
-            return [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-                UIBezierPath *path =
-                    [UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, side, side)
-                                                   cornerRadius:side * 0.28];
-                [[OPAccentColor() colorWithAlphaComponent:0.14] setFill];
-                [path fill];
-                [tinted drawInRect:CGRectMake((side - tinted.size.width) / 2.0,
-                                              (side - tinted.size.height) / 2.0,
-                                              tinted.size.width, tinted.size.height)];
-            }];
-        }
-        return tinted;
+    CGFloat pt = [[UIFontMetrics metricsForTextStyle:UIFontTextStyleHeadline]
+                  scaledValueForValue:17.0];
+    UIImage *tinted = OPIconImage(symbol, pt, OPAccentColor());
+    if (!tinted) return nil;
+    if (OPModernUIEnabled()) {
+        CGFloat side = MAX(28.0, ceil(pt) + 14.0);
+        UIGraphicsImageRenderer *renderer =
+            [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(side, side)];
+        return [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+            UIBezierPath *path =
+                [UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, side, side)
+                                               cornerRadius:side * 0.28];
+            [[OPAccentColor() colorWithAlphaComponent:0.14] setFill];
+            [path fill];
+            [tinted drawInRect:CGRectMake((side - tinted.size.width) / 2.0,
+                                          (side - tinted.size.height) / 2.0,
+                                          tinted.size.width, tinted.size.height)];
+        }];
     }
-    return nil;
+    return tinted;
 }
 
 static UILabel *OPHeader(NSString *symbol, NSString *numberedTitle)
 {
     UILabel *l = OPLabel(numberedTitle, OPFont(UIFontTextStyleHeadline, UIFontWeightSemibold), OPLabelColor());
     UIImage *icon = OPSectionIcon(symbol);
-    if (!icon) return l;
-
     NSString *title = T(numberedTitle);
     NSRange sep = [title rangeOfString:@" · "];
     if (sep.location != NSNotFound) title = [title substringFromIndex:NSMaxRange(sep)];
+    l.accessibilityLabel = title;
+    l.accessibilityTraits = UIAccessibilityTraitHeader;
+    if (!icon) return l;
 
     NSTextAttachment *att = [[NSTextAttachment alloc] init];
     att.image = icon;
@@ -517,7 +851,6 @@ static UILabel *OPHeader(NSString *symbol, NSString *numberedTitle)
 
 static CGFloat OPCardInset(void)
 {
-    if (OPModernUIEnabled()) return 18.0;
     return 16.0;
 }
 
@@ -526,8 +859,18 @@ static UIView *OPCard(UIView *content)
     UIView *card = [[UIView alloc] init];
     card.translatesAutoresizingMaskIntoConstraints = NO;
     card.backgroundColor = OPCardBG();
-    if (OPModernUIEnabled()) card.layer.cornerRadius = 18.0;
-    else card.layer.cornerRadius = 14.0;
+    if (OPModernUIEnabled()) {
+        card.layer.cornerRadius = 16.0;
+        card.layer.borderWidth = OPIncreaseContrastEnabled() ? 1.0 : 0.5;
+        card.layer.borderColor = [UIColor colorWithWhite:0.5 alpha:0.18].CGColor;
+        card.layer.shadowColor = [UIColor blackColor].CGColor;
+        card.layer.shadowOpacity = OPIncreaseContrastEnabled() ? 0.12f : 0.07f;
+        card.layer.shadowRadius = 12.0;
+        card.layer.shadowOffset = CGSizeMake(0, 4);
+        card.layer.masksToBounds = NO;
+    } else {
+        card.layer.cornerRadius = 12.0;
+    }
     if (@available(iOS 13.0, *)) card.layer.cornerCurve = @"continuous";
     content.translatesAutoresizingMaskIntoConstraints = NO;
     [card addSubview:content];
@@ -541,7 +884,7 @@ static UIView *OPCard(UIView *content)
     return card;
 }
 
-/* 给卡片内容底部加一个可伸缩的空白，卡被拉高时内容留在顶部。 */
+/* 给卡片内容底部加一个可伸缩的空白；正常布局下高度为 0，只有外部显式拉高卡片时才吸收空白。 */
 static void OPAddCardFiller(UIStackView *box)
 {
     UIView *last = box.arrangedSubviews.lastObject;
@@ -553,28 +896,15 @@ static void OPAddCardFiller(UIStackView *box)
     [box addArrangedSubview:filler];
 }
 
-/* iPad 双列：最后一张卡片可以被拉高，用来和另一列底部对齐。 */
+/* 宽屏双列：每一列是独立纵向 stack，卡片按自身内容取自然高度，不强制两列等高。 */
 static UIView *OPColumnWithCards(NSArray<UIView *> *cards, CGFloat gap)
 {
-    UIView *column = [[UIView alloc] init];
+    UIStackView *column = [[UIStackView alloc] initWithArrangedSubviews:cards];
+    column.axis = UILayoutConstraintAxisVertical;
+    column.spacing = gap;
+    column.alignment = UIStackViewAlignmentFill;
+    column.distribution = UIStackViewDistributionFill;
     column.translatesAutoresizingMaskIntoConstraints = NO;
-    UIView *previous = nil;
-    for (UIView *card in cards) {
-        [column addSubview:card];
-        card.translatesAutoresizingMaskIntoConstraints = NO;
-        NSLayoutConstraint *top = previous
-            ? [card.topAnchor constraintEqualToAnchor:previous.bottomAnchor constant:gap]
-            : [card.topAnchor constraintEqualToAnchor:column.topAnchor];
-        [NSLayoutConstraint activateConstraints:@[
-            [card.leadingAnchor constraintEqualToAnchor:column.leadingAnchor],
-            [card.trailingAnchor constraintEqualToAnchor:column.trailingAnchor],
-            top,
-        ]];
-        previous = card;
-    }
-    if (previous) {
-        [previous.bottomAnchor constraintEqualToAnchor:column.bottomAnchor].active = YES;
-    }
     return column;
 }
 
@@ -706,9 +1036,6 @@ static NSArray<NSString *> *OPHynisLoaderPaths(void)
     }
     return out;
 }
-
-static const NSInteger OPInjectModeIndex = 1;
-static const NSInteger OPShaderModeIndex = 2;
 
 /* ------------------------------------------------------------------ */
 /* Patching engine                                                     */
@@ -1553,44 +1880,319 @@ static void OPApplyModernButtonStyle(UIButton *b, BOOL primary, CGFloat height)
         }
         [b.heightAnchor constraintGreaterThanOrEqualToConstant:height].active = YES;
     }
+    if (OPButtonShapesEnabled()) {
+        b.layer.borderWidth = MAX(b.layer.borderWidth, 1.0);
+        UIColor *border = primary ? [UIColor colorWithWhite:1.0 alpha:0.85] : OPAccentColor();
+        b.layer.borderColor = border.CGColor;
+    }
 }
 
 /* 面板标题旁的浅色圆角图标底；iOS 12 没有 SF Symbols，返回 nil 由调用方退回到纯文字。 */
 static UIView *OPIconBadge(NSString *symbolName, UIColor *tint, CGFloat side, CGFloat radius)
 {
     if (symbolName.length == 0) return nil;
-    if (@available(iOS 13.0, *)) {
-        UIImageSymbolConfiguration *cfg =
-            [UIImageSymbolConfiguration configurationWithPointSize:side * 0.44
-                                                            weight:UIImageSymbolWeightSemibold];
-        UIImage *image = [UIImage systemImageNamed:symbolName withConfiguration:cfg];
-        if (!image) return nil;
+    UIImage *image = OPIconImage(symbolName, side * 0.44, tint);
+    if (!image) return nil;
 
-        UIView *box = [[UIView alloc] init];
-        box.translatesAutoresizingMaskIntoConstraints = NO;
-        box.backgroundColor = [tint colorWithAlphaComponent:0.13];
-        box.layer.cornerRadius = radius;
-        box.layer.cornerCurve = @"continuous";
+    UIView *box = [[UIView alloc] init];
+    box.translatesAutoresizingMaskIntoConstraints = NO;
+    box.backgroundColor = [tint colorWithAlphaComponent:0.13];
+    box.layer.cornerRadius = radius;
+    if (@available(iOS 13.0, *)) box.layer.cornerCurve = @"continuous";
 
-        UIImageView *icon = [[UIImageView alloc] initWithImage:image];
-        icon.translatesAutoresizingMaskIntoConstraints = NO;
-        icon.tintColor = tint;
-        icon.contentMode = UIViewContentModeScaleAspectFit;
-        [box addSubview:icon];
-        [NSLayoutConstraint activateConstraints:@[
-            [box.widthAnchor constraintEqualToConstant:side],
-            [box.heightAnchor constraintEqualToConstant:side],
-            [icon.centerXAnchor constraintEqualToAnchor:box.centerXAnchor],
-            [icon.centerYAnchor constraintEqualToAnchor:box.centerYAnchor],
-        ]];
-        return box;
-    }
-    return nil;
+    UIImageView *icon = [[UIImageView alloc] initWithImage:image];
+    icon.translatesAutoresizingMaskIntoConstraints = NO;
+    icon.tintColor = tint;
+    icon.contentMode = UIViewContentModeScaleAspectFit;
+    icon.isAccessibilityElement = NO;
+    [box addSubview:icon];
+    [NSLayoutConstraint activateConstraints:@[
+        [box.widthAnchor constraintEqualToConstant:side],
+        [box.heightAnchor constraintEqualToConstant:side],
+        [icon.centerXAnchor constraintEqualToAnchor:box.centerXAnchor],
+        [icon.centerYAnchor constraintEqualToAnchor:box.centerYAnchor],
+    ]];
+    return box;
 }
 
 /* ------------------------------------------------------------------ */
 /* File row                                                            */
 /* ------------------------------------------------------------------ */
+
+typedef NS_ENUM(NSInteger, OPFileRowSelectionStyle) {
+    OPFileRowSelectionStyleLegacySingle = 0,
+    OPFileRowSelectionStyleLegacyMulti,
+    OPFileRowSelectionStyleRadio,
+    OPFileRowSelectionStyleCheckbox,
+};
+
+/* 新 UI 多选复选框：自绘圆角方框 + 勾，使用短促的描边动画，避免 Unicode 字形/弹簧缩放看起来不一致。 */
+@interface OPCheckboxView : UIView
+@property (nonatomic, assign, getter=isChecked) BOOL checked;
+- (void)setChecked:(BOOL)checked animated:(BOOL)animated;
+@end
+
+@implementation OPCheckboxView
+{
+    CAShapeLayer *_boxLayer;
+    CAShapeLayer *_checkLayer;
+    BOOL _checked;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame
+{
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+    self.userInteractionEnabled = NO;
+    self.isAccessibilityElement = NO;
+    self.backgroundColor = [UIColor clearColor];
+
+    _boxLayer = [CAShapeLayer layer];
+    _boxLayer.fillColor = [UIColor clearColor].CGColor;
+    _boxLayer.lineWidth = 1.5;
+    [self.layer addSublayer:_boxLayer];
+
+    _checkLayer = [CAShapeLayer layer];
+    _checkLayer.fillColor = [UIColor clearColor].CGColor;
+    _checkLayer.strokeColor = [UIColor whiteColor].CGColor;
+    _checkLayer.lineWidth = 2.2;
+    _checkLayer.lineCap = kCALineCapRound;
+    _checkLayer.lineJoin = kCALineJoinRound;
+    _checkLayer.strokeEnd = 0.0;
+    [self.layer addSublayer:_checkLayer];
+    return self;
+}
+
+- (void)layoutSubviews
+{
+    [super layoutSubviews];
+    CGFloat scale = self.contentScaleFactor;
+    _boxLayer.contentsScale = scale;
+    _checkLayer.contentsScale = scale;
+    _boxLayer.frame = self.bounds;
+    _checkLayer.frame = self.bounds;
+
+    BOOL high = OPIncreaseContrastEnabled();
+    _boxLayer.lineWidth = high ? 2.0 : 1.5;
+    _checkLayer.lineWidth = high ? 2.6 : 2.2;
+    CGFloat inset = high ? 1.0 : 1.5;
+    UIBezierPath *box = [UIBezierPath bezierPathWithRoundedRect:CGRectInset(self.bounds, inset, inset)
+                                                       cornerRadius:5.0];
+    _boxLayer.path = box.CGPath;
+
+    CGFloat w = CGRectGetWidth(self.bounds);
+    CGFloat h = CGRectGetHeight(self.bounds);
+    UIBezierPath *check = [UIBezierPath bezierPath];
+    [check moveToPoint:CGPointMake(w * 0.26, h * 0.52)];
+    [check addLineToPoint:CGPointMake(w * 0.42, h * 0.68)];
+    [check addLineToPoint:CGPointMake(w * 0.73, h * 0.32)];
+    _checkLayer.path = check.CGPath;
+    if (![_checkLayer animationForKey:@"strokeEnd"]) {
+        [self applyStateAnimated:NO];
+    }
+}
+
+- (void)traitCollectionDidChange:(UITraitCollection *)previous
+{
+    [super traitCollectionDidChange:previous];
+    [self applyStateAnimated:NO];
+}
+
+- (void)setChecked:(BOOL)checked
+{
+    [self setChecked:checked animated:NO];
+}
+
+- (void)setChecked:(BOOL)checked animated:(BOOL)animated
+{
+    _checked = checked;
+    [self applyStateAnimated:animated];
+}
+
+- (void)applyStateAnimated:(BOOL)animated
+{
+    UIColor *accent = OPAccentColor();
+    UIColor *secondary = OPSecondaryLabelColor();
+    UIColor *border = _checked ? accent : secondary;
+    UIColor *fill = _checked ? accent : [UIColor clearColor];
+    if (@available(iOS 13.0, *)) {
+        border = [border resolvedColorWithTraitCollection:self.traitCollection];
+        fill = [fill resolvedColorWithTraitCollection:self.traitCollection];
+    }
+    CGColorRef newFill = fill.CGColor;
+    CGColorRef newBorder = border.CGColor;
+    CGColorRef newCheck = [UIColor whiteColor].CGColor;
+    CGFloat target = _checked ? 1.0 : 0.0;
+
+    if (!animated || OPReduceMotionEnabled()) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        _boxLayer.fillColor = newFill;
+        _boxLayer.strokeColor = newBorder;
+        _checkLayer.strokeColor = newCheck;
+        _checkLayer.strokeEnd = target;
+        [CATransaction commit];
+        return;
+    }
+
+    CGColorRef oldFill = _boxLayer.fillColor;
+    CGColorRef oldBorder = _boxLayer.strokeColor;
+    CGFloat oldEnd = _checkLayer.strokeEnd;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _boxLayer.fillColor = newFill;
+    _boxLayer.strokeColor = newBorder;
+    _checkLayer.strokeColor = newCheck;
+    _checkLayer.strokeEnd = target;
+
+    CABasicAnimation *fillAnim = [CABasicAnimation animationWithKeyPath:@"fillColor"];
+    fillAnim.fromValue = (__bridge id)oldFill;
+    fillAnim.toValue = (__bridge id)newFill;
+    fillAnim.duration = 0.16;
+    [_boxLayer addAnimation:fillAnim forKey:@"fillColor"];
+
+    CABasicAnimation *borderAnim = [CABasicAnimation animationWithKeyPath:@"strokeColor"];
+    borderAnim.fromValue = (__bridge id)oldBorder;
+    borderAnim.toValue = (__bridge id)newBorder;
+    borderAnim.duration = 0.16;
+    [_boxLayer addAnimation:borderAnim forKey:@"strokeColor"];
+
+    CABasicAnimation *checkAnim = [CABasicAnimation animationWithKeyPath:@"strokeEnd"];
+    checkAnim.fromValue = @(oldEnd);
+    checkAnim.toValue = @(target);
+    checkAnim.duration = 0.22;
+    checkAnim.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    [_checkLayer addAnimation:checkAnim forKey:@"strokeEnd"];
+    [CATransaction commit];
+}
+@end
+
+/* 新 UI 单选圆环：与多选复选框同 20pt 外框，使用圆环 + 圆点并避免字形大小不一致。 */
+@interface OPRadioView : UIView
+@property (nonatomic, assign, getter=isChecked) BOOL checked;
+- (void)setChecked:(BOOL)checked animated:(BOOL)animated;
+@end
+
+@implementation OPRadioView
+{
+    CAShapeLayer *_ringLayer;
+    CAShapeLayer *_dotLayer;
+    BOOL _checked;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame
+{
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+    self.userInteractionEnabled = NO;
+    self.isAccessibilityElement = NO;
+    self.backgroundColor = [UIColor clearColor];
+
+    _ringLayer = [CAShapeLayer layer];
+    _ringLayer.fillColor = [UIColor clearColor].CGColor;
+    _ringLayer.lineWidth = 1.5;
+    [self.layer addSublayer:_ringLayer];
+
+    _dotLayer = [CAShapeLayer layer];
+    _dotLayer.fillColor = OPAccentColor().CGColor;
+    _dotLayer.opacity = 0.0;
+    [self.layer addSublayer:_dotLayer];
+    return self;
+}
+
+- (void)layoutSubviews
+{
+    [super layoutSubviews];
+    CGFloat scale = self.contentScaleFactor;
+    _ringLayer.contentsScale = scale;
+    _dotLayer.contentsScale = scale;
+    _ringLayer.frame = self.bounds;
+    _dotLayer.frame = self.bounds;
+
+    BOOL high = OPIncreaseContrastEnabled();
+    _ringLayer.lineWidth = high ? 2.0 : 1.5;
+    CGFloat inset = high ? 1.0 : 1.5;
+    CGFloat w = CGRectGetWidth(self.bounds);
+    CGFloat h = CGRectGetHeight(self.bounds);
+    CGFloat diameter = MIN(w, h) - inset * 2.0;
+    CGRect ringRect = CGRectMake((w - diameter) / 2.0, (h - diameter) / 2.0,
+                                 diameter, diameter);
+    _ringLayer.path = [UIBezierPath bezierPathWithOvalInRect:ringRect].CGPath;
+
+    CGFloat dotRadius = MIN(w, h) * 0.22;
+    CGRect dotRect = CGRectMake(w / 2.0 - dotRadius, h / 2.0 - dotRadius,
+                                dotRadius * 2.0, dotRadius * 2.0);
+    _dotLayer.path = [UIBezierPath bezierPathWithOvalInRect:dotRect].CGPath;
+    if (![_dotLayer animationForKey:@"opacity"] &&
+        ![_ringLayer animationForKey:@"strokeColor"]) {
+        [self applyStateAnimated:NO];
+    }
+}
+
+- (void)traitCollectionDidChange:(UITraitCollection *)previous
+{
+    [super traitCollectionDidChange:previous];
+    [self applyStateAnimated:NO];
+}
+
+- (void)setChecked:(BOOL)checked
+{
+    [self setChecked:checked animated:NO];
+}
+
+- (void)setChecked:(BOOL)checked animated:(BOOL)animated
+{
+    _checked = checked;
+    [self applyStateAnimated:animated];
+}
+
+- (void)applyStateAnimated:(BOOL)animated
+{
+    UIColor *accent = OPAccentColor();
+    UIColor *secondary = OPSecondaryLabelColor();
+    UIColor *ring = _checked ? accent : secondary;
+    UIColor *dot = accent;
+    if (@available(iOS 13.0, *)) {
+        ring = [ring resolvedColorWithTraitCollection:self.traitCollection];
+        dot = [dot resolvedColorWithTraitCollection:self.traitCollection];
+    }
+    CGColorRef newRing = ring.CGColor;
+    CGColorRef newDot = dot.CGColor;
+    CGFloat target = _checked ? 1.0 : 0.0;
+
+    if (!animated || OPReduceMotionEnabled()) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        _ringLayer.strokeColor = newRing;
+        _dotLayer.fillColor = newDot;
+        _dotLayer.opacity = (float)target;
+        [CATransaction commit];
+        return;
+    }
+
+    CGColorRef oldRing = _ringLayer.strokeColor;
+    float oldOpacity = _dotLayer.opacity;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _ringLayer.strokeColor = newRing;
+    _dotLayer.fillColor = newDot;
+    _dotLayer.opacity = (float)target;
+
+    CABasicAnimation *ringAnim = [CABasicAnimation animationWithKeyPath:@"strokeColor"];
+    ringAnim.fromValue = (__bridge id)oldRing;
+    ringAnim.toValue = (__bridge id)newRing;
+    ringAnim.duration = 0.16;
+    [_ringLayer addAnimation:ringAnim forKey:@"strokeColor"];
+
+    CABasicAnimation *dotAnim = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    dotAnim.fromValue = @(oldOpacity);
+    dotAnim.toValue = @(target);
+    dotAnim.duration = 0.18;
+    dotAnim.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    [_dotLayer addAnimation:dotAnim forKey:@"opacity"];
+    [CATransaction commit];
+}
+@end
 
 @interface OPFileRow : UIControl <UIGestureRecognizerDelegate, UIContextMenuInteractionDelegate>
 @property (nonatomic, strong) UILabel *titleLabel;
@@ -1603,6 +2205,7 @@ static UIView *OPIconBadge(NSString *symbolName, UIColor *tint, CGFloat side, CG
 @property (nonatomic, assign) BOOL swipeOpen;
 @property (nonatomic, assign) BOOL swipeEnabled;
 @property (nonatomic, assign) BOOL selectionCircleStyle;
+@property (nonatomic, assign) OPFileRowSelectionStyle selectionStyle;
 - (void)setSelectedState:(BOOL)selected;
 - (void)setSelectedState:(BOOL)selected animated:(BOOL)animated;
 - (void)setSelectionCircleStyle:(BOOL)circle;
@@ -1620,6 +2223,8 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
     UIView   *_content;
     UIButton *_deleteButton;
     UIButton *_shareButton;
+    OPCheckboxView *_checkboxView;
+    OPRadioView *_radioView;
     CGFloat   _offset;
     CGFloat   _panStart;
 }
@@ -1665,7 +2270,7 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
     [self addSubview:_content];
 
     _titleLabel = OPLabel(@"", OPFont(UIFontTextStyleBody, UIFontWeightSemibold), OPLabelColor());
-    _subLabel = OPLabel(@"", OPFont(UIFontTextStyleCaption1, UIFontWeightRegular), OPSecondaryLabelColor());
+    _subLabel = OPLabel(@"", OPFont(UIFontTextStyleFootnote, UIFontWeightRegular), OPSecondaryLabelColor());
     _checkLabel = OPLabel(@"", OPFont(UIFontTextStyleBody, UIFontWeightBold), OPAccentColor());
     _checkLabel.textAlignment = NSTextAlignmentRight;
     [_checkLabel setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
@@ -1680,35 +2285,42 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
     leading.alignment = UIStackViewAlignmentCenter;
     leading.spacing = 0.0;
     leading.translatesAutoresizingMaskIntoConstraints = NO;
-    if (@available(iOS 13.0, *)) {
-        if (OPModernUIEnabled()) {
-            UIView *iconBox = [[UIView alloc] init];
-            iconBox.translatesAutoresizingMaskIntoConstraints = NO;
-            iconBox.backgroundColor = [OPAccentColor() colorWithAlphaComponent:0.12];
-            iconBox.layer.cornerRadius = 9.0;
-            iconBox.layer.cornerCurve = @"continuous";
-            UIImageView *icon = [[UIImageView alloc] initWithImage:
-                [UIImage systemImageNamed:@"doc.fill"
-                         withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:17.0
-                                                                                           weight:UIImageSymbolWeightMedium]]];
-            icon.tintColor = OPAccentColor();
-            icon.translatesAutoresizingMaskIntoConstraints = NO;
-            [iconBox addSubview:icon];
-            [NSLayoutConstraint activateConstraints:@[
-                [iconBox.widthAnchor constraintEqualToConstant:34.0],
-                [iconBox.heightAnchor constraintEqualToConstant:34.0],
-                [icon.centerXAnchor constraintEqualToAnchor:iconBox.centerXAnchor],
-                [icon.centerYAnchor constraintEqualToAnchor:iconBox.centerYAnchor],
-            ]];
-            [leading addArrangedSubview:iconBox];
-            leading.spacing = 12.0;
-        }
+    if (OPModernUIEnabled()) {
+        UIView *iconBox = [[UIView alloc] init];
+        iconBox.translatesAutoresizingMaskIntoConstraints = NO;
+        iconBox.backgroundColor = [OPAccentColor() colorWithAlphaComponent:0.12];
+        iconBox.layer.cornerRadius = 8.0;
+        if (@available(iOS 13.0, *)) iconBox.layer.cornerCurve = @"continuous";
+        UIImageView *icon = [[UIImageView alloc] initWithImage:
+            OPIconImage(@"doc.fill", 17.0, OPAccentColor())];
+        icon.tintColor = OPAccentColor();
+        icon.translatesAutoresizingMaskIntoConstraints = NO;
+        icon.isAccessibilityElement = NO;
+        [iconBox addSubview:icon];
+        [NSLayoutConstraint activateConstraints:@[
+            [iconBox.widthAnchor constraintEqualToConstant:32.0],
+            [iconBox.heightAnchor constraintEqualToConstant:32.0],
+            [icon.centerXAnchor constraintEqualToAnchor:iconBox.centerXAnchor],
+            [icon.centerYAnchor constraintEqualToAnchor:iconBox.centerYAnchor],
+        ]];
+        [leading addArrangedSubview:iconBox];
+        leading.spacing = 16.0;
     }
     [leading addArrangedSubview:text];
 
     [_content addSubview:leading];
     [_content addSubview:_checkLabel];
     _checkLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    if (OPModernUIEnabled()) {
+        _checkboxView = [[OPCheckboxView alloc] initWithFrame:CGRectZero];
+        _checkboxView.translatesAutoresizingMaskIntoConstraints = NO;
+        _checkboxView.hidden = YES;
+        [_content addSubview:_checkboxView];
+        _radioView = [[OPRadioView alloc] initWithFrame:CGRectZero];
+        _radioView.translatesAutoresizingMaskIntoConstraints = NO;
+        _radioView.hidden = YES;
+        [_content addSubview:_radioView];
+    }
 
     [NSLayoutConstraint activateConstraints:@[
         [_content.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
@@ -1734,6 +2346,18 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
         [_checkLabel.centerYAnchor constraintEqualToAnchor:_content.centerYAnchor],
         [self.heightAnchor constraintGreaterThanOrEqualToConstant:56],
     ]];
+    if (_checkboxView) {
+        [NSLayoutConstraint activateConstraints:@[
+            [_checkboxView.trailingAnchor constraintEqualToAnchor:_content.trailingAnchor],
+            [_checkboxView.centerYAnchor constraintEqualToAnchor:_content.centerYAnchor],
+            [_checkboxView.widthAnchor constraintEqualToConstant:20.0],
+            [_checkboxView.heightAnchor constraintEqualToConstant:20.0],
+            [_radioView.trailingAnchor constraintEqualToAnchor:_content.trailingAnchor],
+            [_radioView.centerYAnchor constraintEqualToAnchor:_content.centerYAnchor],
+            [_radioView.widthAnchor constraintEqualToConstant:20.0],
+            [_radioView.heightAnchor constraintEqualToConstant:20.0],
+        ]];
+    }
 
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self
                                                                         action:@selector(handlePan:)];
@@ -1756,6 +2380,7 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
     self.swipeEnabled = YES;
     self.isAccessibilityElement = YES;
     self.accessibilityTraits = UIAccessibilityTraitButton;
+    self.accessibilityHint = T(@"轻点选择；长按可分享或删除");
     UIAccessibilityCustomAction *remove =
         [[UIAccessibilityCustomAction alloc] initWithName:T(@"删除")
                                                   target:self
@@ -1921,9 +2546,53 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
 
 - (void)setSelectedState:(BOOL)selected animated:(BOOL)animated
 {
-    NSString *text = selected ? @"✓" : (self.selectionCircleStyle ? @"○" : @"");
+    if (self.selectionStyle == OPFileRowSelectionStyleCheckbox) {
+        self.accessibilityValue = selected ? T(@"已勾选") : T(@"未勾选");
+    } else {
+        self.accessibilityValue = selected ? T(@"已选择") : T(@"未选择");
+    }
+    if (OPModernUIEnabled()) {
+        self.accessibilityTraits = UIAccessibilityTraitButton |
+            (selected ? UIAccessibilityTraitSelected : 0);
+    }
+    if (self.selectionStyle == OPFileRowSelectionStyleCheckbox) {
+        /* 复选框用自绘图层，避免 Unicode 字形和弹簧缩放带来的不一致。 */
+        self.checkLabel.text = selected ? @"\u2611\uFE0E" : @"\u2610\uFE0E";
+        self.checkLabel.hidden = YES;
+        _checkboxView.hidden = NO;
+        _radioView.hidden = YES;
+        [_checkboxView setChecked:selected animated:animated];
+        return;
+    }
+    if (self.selectionStyle == OPFileRowSelectionStyleRadio) {
+        /* 单选圆环与复选框同 20pt 外框，避免 Unicode 圆点显得更小。 */
+        self.checkLabel.text = selected ? @"◉" : @"○";
+        self.checkLabel.hidden = YES;
+        _checkboxView.hidden = YES;
+        _radioView.hidden = NO;
+        [_radioView setChecked:selected animated:animated];
+        return;
+    }
+    _checkboxView.hidden = YES;
+    _radioView.hidden = YES;
+
+    NSString *text = @"";
+    BOOL hidden = NO;
+    switch (self.selectionStyle) {
+        case OPFileRowSelectionStyleLegacySingle:
+            text = @"✓";
+            hidden = !selected;
+            break;
+        case OPFileRowSelectionStyleLegacyMulti:
+            text = selected ? @"✓" : @"○";
+            break;
+        case OPFileRowSelectionStyleRadio:
+            text = selected ? @"◉" : @"○";
+            break;
+        case OPFileRowSelectionStyleCheckbox:
+            break;   /* 已在上方提前返回 */
+    }
     UIColor *color = selected ? OPAccentColor() : OPSecondaryLabelColor();
-    BOOL hidden = (!selected && !self.selectionCircleStyle);
     if ([self.checkLabel.text isEqualToString:text] &&
         self.checkLabel.hidden == hidden &&
         [self.checkLabel.textColor isEqual:color]) {
@@ -1994,7 +2663,24 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
 - (void)setSelectionCircleStyle:(BOOL)circle
 {
     _selectionCircleStyle = circle;   /* 直接写 ivar，避免 setter 递归 */
-    if (!circle) self.checkLabel.hidden = YES;
+    if (OPModernUIEnabled()) {
+        if (circle) {
+            self.selectionStyle = OPFileRowSelectionStyleCheckbox;
+            _checkboxView.hidden = NO;
+            _radioView.hidden = YES;
+            self.accessibilityHint = T(@"多选模式；轻点勾选或取消勾选；长按可分享或删除");
+        } else {
+            self.selectionStyle = OPFileRowSelectionStyleRadio;
+            _checkboxView.hidden = YES;
+            _radioView.hidden = NO;
+            self.accessibilityHint = T(@"轻点选择或取消；长按可分享或删除");
+        }
+    } else {
+        self.selectionStyle = circle ? OPFileRowSelectionStyleLegacyMulti
+                                     : OPFileRowSelectionStyleLegacySingle;
+        _checkboxView.hidden = YES;
+        _radioView.hidden = YES;
+    }
 }
 @end
 
@@ -2081,7 +2767,7 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
     _titleLabel = OPLabel(@"从「文件」选择 IPA", OPFont(UIFontTextStyleSubheadline, UIFontWeightSemibold),
                           OPAccentColor());
     _titleLabel.textAlignment = NSTextAlignmentCenter;
-    _hintLabel = OPLabel(@"也可以长按 IPA 分享到本应用", OPFont(UIFontTextStyleCaption1, UIFontWeightRegular),
+    _hintLabel = OPLabel(@"也可以长按 IPA 分享到本应用", OPFont(UIFontTextStyleSubheadline, UIFontWeightRegular),
                          OPSecondaryLabelColor());
     _hintLabel.textAlignment = NSTextAlignmentCenter;
     self.isAccessibilityElement = YES;
@@ -2153,7 +2839,7 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
 
 - (UIView *)sectionTitle:(NSString *)text
 {
-    UILabel *l = OPLabel(text, OPFont(UIFontTextStyleFootnote, UIFontWeightSemibold),
+    UILabel *l = OPLabel(text, OPFont(UIFontTextStyleSubheadline, UIFontWeightSemibold),
                          OPSecondaryLabelColor());
     return l;
 }
@@ -2167,16 +2853,17 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
 - (void)viewDidLoad
 {
     [super viewDidLoad];
-    self.view.backgroundColor = OPCardBG();
+    BOOL classic = !OPModernUIEnabled();
+    self.view.backgroundColor = classic ? OPGroupedBG() : OPCardBG();
 
     UILabel *title = OPLabel(T(@"关于"), OPFont(UIFontTextStyleTitle2, UIFontWeightBold), OPLabelColor());
     self.titleLabel = title;
     UILabel *sub = OPLabel([NSString stringWithFormat:@"%@ %@", T(@"版本"), self.versionText ?: @"?"],
-                           OPFont(UIFontTextStyleFootnote, UIFontWeightRegular), OPSecondaryLabelColor());
+                           OPFont(UIFontTextStyleSubheadline, UIFontWeightRegular), OPSecondaryLabelColor());
     self.subLabel = sub;
 
     UILabel *note = OPLabel(@"本界面版由原「Minecraft iOS IPA Ore UI 自动处理工具 1.0.1」重制而来，打补丁思路与三个 dylib 均来自原作者。感谢以上人员对本项目的贡献与支持。",
-                            OPFont(UIFontTextStyleCaption1, UIFontWeightRegular), OPSecondaryLabelColor());
+                            OPFont(UIFontTextStyleFootnote, UIFontWeightRegular), OPSecondaryLabelColor());
 
     UIStackView *content = [[UIStackView alloc] initWithArrangedSubviews:@[
         OPLabel(T(@"把你砸壳的 Minecraft IPA 打上「去掉 Ore UI」补丁，再重新打包。"),
@@ -2202,6 +2889,10 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
 
     UIScrollView *scroll = [[UIScrollView alloc] init];
     scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    if (classic) {
+        content.layoutMargins = UIEdgeInsetsMake(16, 16, 16, 16);
+        content.layoutMarginsRelativeArrangement = YES;
+    }
     [scroll addSubview:content];
     content.translatesAutoresizingMaskIntoConstraints = NO;
     [NSLayoutConstraint activateConstraints:@[
@@ -2214,17 +2905,24 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
 
     UIButton *done = [[OPMultilineButton alloc] initWithFrame:CGRectZero];
     [done setTitle:T(@"完成") forState:UIControlStateNormal];
-    [done setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    if (classic) {
+        [done setTitleColor:OPAccentColor() forState:UIControlStateNormal];
+        done.backgroundColor = [UIColor clearColor];
+        done.layer.borderWidth = 1.0;
+        done.layer.borderColor = OPAccentColor().CGColor;
+    } else {
+        [done setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        done.backgroundColor = OPAccentColor();
+    }
     done.titleLabel.font = OPFont(UIFontTextStyleHeadline, UIFontWeightSemibold);
     OPConfigureButtonTitle(done);
-    done.backgroundColor = OPAccentColor();
     done.layer.cornerRadius = 12.0;
     done.clipsToBounds = YES;
     [done addTarget:self action:@selector(doneTapped) forControlEvents:UIControlEventTouchUpInside];
     done.translatesAutoresizingMaskIntoConstraints = NO;
     done.contentEdgeInsets = UIEdgeInsetsMake(12, 16, 12, 16);
     [done.heightAnchor constraintGreaterThanOrEqualToConstant:48.0].active = YES;
-    OPApplyModernButtonStyle(done, YES, 48.0);
+    OPApplyModernButtonStyle(done, !classic, 48.0);
     done.titleLabel.numberOfLines = 1;
     self.doneButton = done;
 
@@ -2293,7 +2991,8 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
 - (void)viewDidLoad
 {
     [super viewDidLoad];
-    self.view.backgroundColor = OPCardBG();
+    BOOL classic = !OPModernUIEnabled();
+    self.view.backgroundColor = classic ? OPGroupedBG() : OPCardBG();
 
     UILabel *title = OPLabel(T(@"从其他 App 分享导入"),
                              OPFont(UIFontTextStyleTitle2, UIFontWeightBold), OPLabelColor());
@@ -2301,18 +3000,25 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
 
     UIButton *done = [[OPMultilineButton alloc] initWithFrame:CGRectZero];
     [done setTitle:T(@"完成") forState:UIControlStateNormal];
-    [done setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    if (classic) {
+        [done setTitleColor:OPAccentColor() forState:UIControlStateNormal];
+        done.backgroundColor = [UIColor clearColor];
+        done.layer.borderWidth = 1.0;
+        done.layer.borderColor = OPAccentColor().CGColor;
+    } else {
+        [done setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        done.backgroundColor = OPAccentColor();
+    }
     done.titleLabel.font = OPFont(UIFontTextStyleHeadline, UIFontWeightSemibold);
     OPConfigureButtonTitle(done);
     done.titleLabel.numberOfLines = 1;
-    done.backgroundColor = OPAccentColor();
     done.layer.cornerRadius = 12.0;
     done.clipsToBounds = YES;
     [done addTarget:self action:@selector(doneTapped) forControlEvents:UIControlEventTouchUpInside];
     done.translatesAutoresizingMaskIntoConstraints = NO;
     done.contentEdgeInsets = UIEdgeInsetsMake(12, 16, 12, 16);
     [done.heightAnchor constraintGreaterThanOrEqualToConstant:48.0].active = YES;
-    OPApplyModernButtonStyle(done, YES, 48.0);
+    OPApplyModernButtonStyle(done, !classic, 48.0);
     self.doneButton = done;
 
     UILabel *message = OPLabel(@"在「文件」App 里长按 .ipa → 点「分享」→ 在列表里选「去OreUI打包」。\n\n导入后会自动选中它，回到这里点「开始处理」就行。",
@@ -2324,6 +3030,10 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
 
     UIScrollView *scroll = [[UIScrollView alloc] init];
     scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    if (classic) {
+        content.layoutMargins = UIEdgeInsetsMake(16, 16, 16, 16);
+        content.layoutMarginsRelativeArrangement = YES;
+    }
     [scroll addSubview:content];
     content.translatesAutoresizingMaskIntoConstraints = NO;
     [NSLayoutConstraint activateConstraints:@[
@@ -2482,7 +3192,7 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
 {
     UIView *v = [[UIView alloc] init];
     v.translatesAutoresizingMaskIntoConstraints = NO;
-    v.backgroundColor = [UIColor colorWithWhite:0.5 alpha:0.20];
+    v.backgroundColor = OPSeparatorColor();
     [v.heightAnchor constraintEqualToConstant:0.5].active = YES;
     return v;
 }
@@ -2866,11 +3576,14 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
 @property (nonatomic, strong) UIScrollView *scroll;
 @property (nonatomic, strong) UIStackView *stack;
 @property (nonatomic, strong) UIStackView *fileList;
+@property (nonatomic, strong) UIScrollView *fileScroll;
+@property (nonatomic, strong) NSLayoutConstraint *fileListMaxHeightConstraint;
 @property (nonatomic, strong) UILabel *emptyLabel;
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) UIProgressView *progress;
 @property (nonatomic, strong) UITextView *logView;
 @property (nonatomic, strong) UIButton *startButton;
+@property (nonatomic, strong) UIButton *classicStartButton;
 @property (nonatomic, strong) UIButton *detectButton;
 @property (nonatomic, strong) OPDropZone *dropZone;
 @property (nonatomic, strong) OPSettingRow *bundleIDRow;
@@ -2921,13 +3634,15 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
 @property (nonatomic, strong) UIBarButtonItem *refreshItem;
 @property (nonatomic, strong) UIBarButtonItem *cancelItem;
 @property (nonatomic, strong) UIBarButtonItem *languageItem;
-@property (nonatomic, strong) UIBarButtonItem *githubItem;
 @property (nonatomic, strong) UIView *batchBar;
 @property (nonatomic, strong) UIStackView *batchRow;
 @property (nonatomic, strong) UIStackView *batchButtonRow;
 @property (nonatomic, strong) UILabel *batchLabel;
 @property (nonatomic, strong) UIButton *batchProcessButton;
 @property (nonatomic, strong) UIButton *batchDeleteButton;
+@property (nonatomic, strong) UIView *workflowBar;
+@property (nonatomic, strong) UIStackView *workflowRow;
+@property (nonatomic, strong) UILabel *workflowLabel;
 @property (nonatomic, strong) UISwitch *debugSwitch;
 @property (nonatomic, strong) OPLinkRow *debugShareButton;
 @property (nonatomic, strong) OPLinkRow *debugClearButton;
@@ -2946,6 +3661,9 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
 - (OPConfirmSheet *)clearLogSheet;
 - (void)rebuildInterfacePreservingSelection;
 - (void)modernUIToggled;
+- (void)buildWorkflowBar;
+- (void)updateWorkflowBarLayoutForContentSize;
+- (void)accessibilityDisplayChanged;
 @property (nonatomic, strong) UIView *debugCard;
 @property (nonatomic, strong) UIView *creditsCard;
 @property (nonatomic, strong) UIView *resourceCard;
@@ -2959,6 +3677,7 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
 @property (nonatomic, assign) BOOL logExpanded;
 @property (nonatomic, assign) NSUInteger logCount;
 @property (nonatomic, strong) NSLayoutConstraint *maxWidthConstraint;
+@property (nonatomic, strong) NSLayoutConstraint *contentWidthConstraint;
 @property (nonatomic, copy) NSString *customBundleID;
 @end
 
@@ -3015,20 +3734,6 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
 
 #define OP_REPO_URL   @"https://github.com/Xiaobumoxie/oreui-patcher-ios"
 #define OP_LATEST_API @"https://api.github.com/repos/Xiaobumoxie/oreui-patcher-ios/releases/latest"
-
-static UIImage *OPBarIcon(UIImage *img, CGFloat pt)
-{
-    if (!img) return nil;
-    CGFloat scale = [UIScreen mainScreen].scale;
-    UIGraphicsImageRendererFormat *f = [UIGraphicsImageRendererFormat defaultFormat];
-    f.scale = scale;
-    f.opaque = NO;
-    UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(pt, pt) format:f];
-    UIImage *out = [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-        [img drawInRect:CGRectMake(0, 0, pt, pt)];
-    }];
-    return [out imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-}
 
 static NSInteger OPVersionComponent(NSString *v, NSUInteger idx)
 {
@@ -3242,7 +3947,7 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
     _text.editable = NO;
     _text.selectable = YES;
     _text.backgroundColor = OPCardBG();
-    _text.layer.cornerRadius = 14.0;
+    _text.layer.cornerRadius = OPModernUIEnabled() ? 16.0 : 12.0;
     _text.clipsToBounds = YES;
     _text.textContainerInset = UIEdgeInsetsMake(14, 12, 14, 12);
     _text.textColor = OPLabelColor();
@@ -3359,7 +4064,7 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
 
 - (UIView *)sectionTitle:(NSString *)text
 {
-    return OPLabel(text, OPFont(UIFontTextStyleFootnote, UIFontWeightSemibold), OPSecondaryLabelColor());
+    return OPLabel(text, OPFont(UIFontTextStyleSubheadline, UIFontWeightSemibold), OPSecondaryLabelColor());
 }
 
 - (UIView *)bullet:(NSString *)text
@@ -3396,7 +4101,8 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
 - (void)viewDidLoad
 {
     [super viewDidLoad];
-    self.view.backgroundColor = OPCardBG();
+    BOOL classic = !OPModernUIEnabled();
+    self.view.backgroundColor = classic ? OPGroupedBG() : OPCardBG();
 
     NSString *version = self.result[@"version"] ?: @"?";
     NSString *build = self.result[@"build"] ?: @"?";
@@ -3408,7 +4114,7 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
 
     UILabel *title = OPLabel(T(@"检测结果"), OPFont(UIFontTextStyleTitle2, UIFontWeightBold), OPLabelColor());
     UILabel *sub = OPLabel([NSString stringWithFormat:@"%@ %@ (%@)", T(@"版本"), version, build],
-                           OPFont(UIFontTextStyleFootnote, UIFontWeightRegular), OPSecondaryLabelColor());
+                           OPFont(UIFontTextStyleSubheadline, UIFontWeightRegular), OPSecondaryLabelColor());
 
     BOOL custom = self.customLayout;
     NSString *statusText = custom
@@ -3463,6 +4169,10 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
     UIScrollView *scroll = [[UIScrollView alloc] init];
     scroll.translatesAutoresizingMaskIntoConstraints = NO;
     scroll.alwaysBounceVertical = YES;
+    if (classic) {
+        content.layoutMargins = UIEdgeInsetsMake(16, 16, 16, 16);
+        content.layoutMarginsRelativeArrangement = YES;
+    }
     [scroll addSubview:content];
     [NSLayoutConstraint activateConstraints:@[
         [content.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor],
@@ -3770,7 +4480,14 @@ didFinishDownloadingToURL:(NSURL *)location
             }
         }
     }
-    [super presentViewController:viewControllerToPresent animated:flag completion:completion];
+    viewControllerToPresent.view.accessibilityViewIsModal = YES;
+    [super presentViewController:viewControllerToPresent animated:flag completion:^{
+        if (completion) completion();
+        if (UIAccessibilityIsVoiceOverRunning()) {
+            UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification,
+                                            viewControllerToPresent.view);
+        }
+    }];
 }
 
 - (void)viewDidLoad
@@ -3801,23 +4518,21 @@ didFinishDownloadingToURL:(NSURL *)location
                                                       style:UIBarButtonItemStylePlain
                                                      target:self
                                                      action:@selector(cancelTapped)];
-    [self updateRightBarItems];
-    UIImage *globe = nil;
-    if (@available(iOS 13.0, *)) globe = [UIImage systemImageNamed:@"globe"];
-    if (globe) {
-        self.languageItem = [[UIBarButtonItem alloc] initWithImage:globe
-                                                             style:UIBarButtonItemStylePlain
-                                                            target:self
-                                                            action:@selector(languageTapped)];
-    } else {
-        self.languageItem = [[UIBarButtonItem alloc] initWithTitle:@"文A"
-                                                             style:UIBarButtonItemStylePlain
-                                                            target:self
-                                                            action:@selector(languageTapped)];
+    if (OPModernUIEnabled()) {
+        self.selectItem.accessibilityLabel = T(@"多选");
+        self.selectItem.accessibilityHint = T(@"进入多选管理，不改变当前处理目标");
+        self.selectDoneItem.accessibilityLabel = T(@"退出多选");
+        self.selectDoneItem.accessibilityHint = T(@"返回单选处理目标");
     }
+    [self updateRightBarItems];
+    UIImage *globe = [OPIconImage(@"globe", 22.0, OPAccentColor())
+        imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+    self.languageItem = [[UIBarButtonItem alloc] initWithImage:globe
+                                                         style:UIBarButtonItemStylePlain
+                                                        target:self
+                                                        action:@selector(languageTapped)];
     self.languageItem.accessibilityLabel = T(@"语言");
-    self.githubItem = [self githubBarItem];
-    self.navigationItem.leftBarButtonItems = @[self.languageItem, self.githubItem];
+    self.navigationItem.leftBarButtonItems = @[self.languageItem];
 
     self.scroll = [[UIScrollView alloc] init];
     self.scroll.translatesAutoresizingMaskIntoConstraints = NO;
@@ -3827,19 +4542,19 @@ didFinishDownloadingToURL:(NSURL *)location
 
     self.stack = [[UIStackView alloc] init];
     self.stack.axis = UILayoutConstraintAxisVertical;
-    if (OPModernUIEnabled()) self.stack.spacing = 18.0;
-    else self.stack.spacing = 16.0;
+    self.stack.spacing = OPModernUIEnabled() ? 24.0 : 16.0;
     self.stack.translatesAutoresizingMaskIntoConstraints = NO;
     [self.scroll addSubview:self.stack];
 
-    self.maxWidthConstraint = [self.stack.widthAnchor constraintLessThanOrEqualToConstant:660.0];
+    self.maxWidthConstraint = [self.stack.widthAnchor constraintLessThanOrEqualToConstant:680.0];
     UILayoutGuide *content = self.scroll.contentLayoutGuide;
-    NSLayoutConstraint *w1 = [self.stack.widthAnchor constraintEqualToAnchor:content.widthAnchor constant:-32.0];
-    w1.priority = 999;
+    self.contentWidthConstraint =
+        [self.stack.widthAnchor constraintEqualToAnchor:content.widthAnchor constant:-32.0];
+    self.contentWidthConstraint.priority = 999;
     CGFloat topPad = 16.0;
-    CGFloat bottomPad = 28.0;
+    CGFloat bottomPad = 24.0;
     if (OPModernUIEnabled()) {
-        topPad = 20.0;
+        topPad = 24.0;
         bottomPad = 32.0;
     }
     [NSLayoutConstraint activateConstraints:@[
@@ -3850,7 +4565,7 @@ didFinishDownloadingToURL:(NSURL *)location
 
         [content.widthAnchor constraintEqualToAnchor:self.scroll.frameLayoutGuide.widthAnchor],
         [self.stack.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
-        w1,
+        self.contentWidthConstraint,
         self.maxWidthConstraint,
         [self.stack.topAnchor constraintEqualToAnchor:content.topAnchor constant:topPad],
         [self.stack.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-bottomPad],
@@ -3860,12 +4575,11 @@ didFinishDownloadingToURL:(NSURL *)location
     self.importCard = [self buildImportCard];
     self.actionCard = [self buildActionCard];
 
-    if (@available(iOS 15.0, *)) {
-        self.settingsCard = [self buildSettingsCard];
-    }
+    if (OPSupportsNewUIStyle()) self.settingsCard = [self buildSettingsCard];
     self.debugCard = [self buildDebugCard];
     self.creditsCard = [self buildCreditsCard];
     self.resourceCard = [self buildResourceCard];
+    [self buildWorkflowBar];
     [self buildBatchBar];
     [self layoutSections];
 
@@ -3881,6 +4595,16 @@ didFinishDownloadingToURL:(NSURL *)location
                                              selector:@selector(handleShareDebugNotification:)
                                                  name:@"OPShareDebugLog"
                                                object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(accessibilityDisplayChanged)
+                                                 name:UIAccessibilityDarkerSystemColorsStatusDidChangeNotification
+                                               object:nil];
+    if (@available(iOS 14.0, *)) {
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(accessibilityDisplayChanged)
+                                                     name:UIAccessibilityButtonShapesEnabledStatusDidChangeNotification
+                                                   object:nil];
+    }
     [self updateRightBarItems];
     [self rescan];
     OPCleanupInstalledUpdates();
@@ -3894,10 +4618,21 @@ didFinishDownloadingToURL:(NSURL *)location
     }
 }
 
+- (void)accessibilityDisplayChanged
+{
+    [self rebuildInterfacePreservingSelection];
+}
+
 - (void)viewDidLayoutSubviews
 {
     [super viewDidLayoutSubviews];
     [self updateScrollInsets];
+    if (self.fileScroll && self.fileList) {
+        BOOL canScroll = self.fileList.bounds.size.height > self.fileScroll.bounds.size.height + 0.5;
+        if (self.fileScroll.scrollEnabled != canScroll) {
+            self.fileScroll.scrollEnabled = canScroll;
+        }
+    }
 }
 
 /* 折叠屏 / iPad 分屏：宽度类变化时重排（展开=regular 两列，折叠=compact 单列） */
@@ -3914,6 +4649,7 @@ didFinishDownloadingToURL:(NSURL *)location
             if (textSizeChanged) {
                 [self updateModeStyleForContentSize];
                 [self updateBatchBarLayoutForContentSize];
+                [self updateWorkflowBarLayoutForContentSize];
             }
             [self layoutSections];
         }
@@ -3933,7 +4669,10 @@ didFinishDownloadingToURL:(NSURL *)location
 - (void)layoutSections
 {
     if (!self.stack) return;
+    [self updateModeStyleForContentSize];
+    CGFloat oldOffsetY = self.scroll.contentOffset.y;
     BOOL accessibilityText = OPLargeTextLayout(self.traitCollection.preferredContentSizeCategory);
+    BOOL modern = OPModernUIEnabled();
     /* 超大字号时优先保证可读性：即使 iPad / 展开的折叠屏也改用单列 */
     BOOL wide = !accessibilityText &&
                 ((self.traitCollection.horizontalSizeClass == UIUserInterfaceSizeClassRegular) ||
@@ -3946,13 +4685,26 @@ didFinishDownloadingToURL:(NSURL *)location
 
     if (self.headerBox) [self.stack addArrangedSubview:self.headerBox];
 
-    /* 左列：导入 → 处理（含日志）；右列：调试 → 鸣谢 → 资源 */
+    /*
+       新 UI：主操作列 + 辅助列，资源卡全宽放底部。
+       经典样式：主操作列 + 辅助列，资源卡归入辅助列，避免右侧过短、
+       资源横跨全宽造成旧版页面重心失衡。
+    */
     NSArray<UIView *> *left = @[self.importCard, self.actionCard];
-    NSMutableArray<UIView *> *right =
-        [NSMutableArray arrayWithObjects:self.debugCard, self.creditsCard, self.resourceCard, nil];
-    if (self.settingsCard) [right insertObject:self.settingsCard atIndex:0];
-    CGFloat gap = 16.0;
-    if (OPModernUIEnabled()) gap = 18.0;
+    NSMutableArray<UIView *> *right = [NSMutableArray array];
+    NSMutableArray<UIView *> *cards = [NSMutableArray arrayWithArray:left];
+    if (self.settingsCard) {
+        [right addObject:self.settingsCard];
+        [cards addObject:self.settingsCard];
+    }
+    [right addObjectsFromArray:@[self.debugCard, self.creditsCard]];
+    [cards addObjectsFromArray:@[self.debugCard, self.creditsCard]];
+    if (!modern) {
+        /* 旧版把资源纳入辅助列，让左右两列职责与高度更均衡。 */
+        [right addObject:self.resourceCard];
+    }
+    [cards addObject:self.resourceCard];
+    CGFloat gap = modern ? 24.0 : 16.0;
 
     if (wide) {
         UIView *l = OPColumnWithCards(left, gap);
@@ -3961,22 +4713,26 @@ didFinishDownloadingToURL:(NSURL *)location
         cols.axis = UILayoutConstraintAxisHorizontal;
         cols.spacing = gap;
         cols.distribution = UIStackViewDistributionFillEqually;
-        cols.alignment = UIStackViewAlignmentFill;
+        cols.alignment = UIStackViewAlignmentTop;
         [self.stack addArrangedSubview:cols];
+        if (modern && self.resourceCard) [self.stack addArrangedSubview:self.resourceCard];
     } else {
-        for (UIView *v in left) [self.stack addArrangedSubview:v];
-        for (UIView *v in right) [self.stack addArrangedSubview:v];
+        for (UIView *v in cards) [self.stack addArrangedSubview:v];
     }
 
-    NSMutableArray<UIView *> *cards =
-        [NSMutableArray arrayWithObjects:self.importCard, self.actionCard,
-                                         self.debugCard, self.creditsCard, self.resourceCard, nil];
-    if (self.settingsCard) [cards insertObject:self.settingsCard atIndex:2];
     [self renumberSections:cards];
-    self.maxWidthConstraint.constant = wide ? 1000.0 : 660.0;
+    self.maxWidthConstraint.constant = wide ? 1040.0 : (modern ? 680.0 : 660.0);
+    self.contentWidthConstraint.constant = wide ? -48.0 : -32.0;
+    self.fileListMaxHeightConstraint.constant = wide ? 360.0 : 300.0;
 
     for (UIView *v in self.stack.arrangedSubviews) {
         v.translatesAutoresizingMaskIntoConstraints = NO;
+    }
+    [self.stack layoutIfNeeded];
+    CGFloat maxY = MAX(0.0, self.scroll.contentSize.height - self.scroll.bounds.size.height
+                              + self.scroll.adjustedContentInset.bottom);
+    if (oldOffsetY > 0.0) {
+        self.scroll.contentOffset = CGPointMake(0.0, MIN(oldOffsetY, maxY));
     }
 }
 
@@ -4015,6 +4771,11 @@ didFinishDownloadingToURL:(NSURL *)location
         bottom += CGRectGetHeight(self.batchBar.bounds);
         if (OPModernUIEnabled()) bottom += 8.0;
     }
+    if (self.workflowBar && !self.workflowBar.hidden) {
+        [self.workflowBar layoutIfNeeded];
+        bottom += CGRectGetHeight(self.workflowBar.bounds);
+        if (OPModernUIEnabled()) bottom += 8.0;
+    }
     UIEdgeInsets inset = UIEdgeInsetsMake(0, 0, bottom, 0);
     if (!UIEdgeInsetsEqualToEdgeInsets(self.scroll.contentInset, inset)) {
         self.scroll.contentInset = inset;
@@ -4026,13 +4787,51 @@ didFinishDownloadingToURL:(NSURL *)location
 
 - (UIView *)buildHeader
 {
+    BOOL modern = OPModernUIEnabled();
+    NSString *versionString = OPF(@"版本 %@", OPAppVersionDisplayString());
+
+    UIView *badge = [[UIView alloc] init];
+    badge.translatesAutoresizingMaskIntoConstraints = NO;
+    badge.backgroundColor = [OPAccentColor() colorWithAlphaComponent:0.12];
+    badge.layer.cornerRadius = 12.0;
+    if (@available(iOS 13.0, *)) badge.layer.cornerCurve = @"continuous";
+
+    UILabel *version = OPLabel(versionString,
+                               OPFont(UIFontTextStyleSubheadline, UIFontWeightSemibold),
+                               OPLabelColor());
+    version.textAlignment = NSTextAlignmentCenter;
+    [badge addSubview:version];
+    [NSLayoutConstraint activateConstraints:@[
+        [version.leadingAnchor constraintEqualToAnchor:badge.leadingAnchor constant:10],
+        [version.trailingAnchor constraintEqualToAnchor:badge.trailingAnchor constant:-10],
+        [version.topAnchor constraintEqualToAnchor:badge.topAnchor constant:4],
+        [version.bottomAnchor constraintEqualToAnchor:badge.bottomAnchor constant:-4],
+    ]];
+
+    UIView *badgeRow = [[UIView alloc] init];
+    badgeRow.translatesAutoresizingMaskIntoConstraints = NO;
+    [badgeRow addSubview:badge];
+    [NSLayoutConstraint activateConstraints:@[
+        [badge.leadingAnchor constraintEqualToAnchor:badgeRow.leadingAnchor],
+        [badge.topAnchor constraintEqualToAnchor:badgeRow.topAnchor],
+        [badge.bottomAnchor constraintEqualToAnchor:badgeRow.bottomAnchor],
+        [badge.trailingAnchor constraintLessThanOrEqualToAnchor:badgeRow.trailingAnchor],
+    ]];
+    badgeRow.hidden = !modern;
+
     UILabel *sub = OPLabel(@"把你自己砸壳的 Minecraft IPA 处理成旧版 JSON UI 的版本。处理在本机完成，只有检查更新/下载更新时会联网。",
-                           OPFont(UIFontTextStyleSubheadline, UIFontWeightRegular), OPSecondaryLabelColor());
-    UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:@[sub]];
+                           OPFont(UIFontTextStyleCallout, UIFontWeightRegular),
+                           OPSecondaryLabelColor());
+
+    /* 经典样式保持原有紧凑标题区，并显示与新版一致的版本标记。 */
+    UILabel *classicVersion = OPLabel(versionString,
+                                      OPFont(UIFontTextStyleSubheadline, UIFontWeightMedium),
+                                      OPSecondaryLabelColor());
+    classicVersion.hidden = modern;
+
+    UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:@[badgeRow, sub, classicVersion]];
     box.axis = UILayoutConstraintAxisVertical;
-    box.spacing = 6.0;
-    box.layoutMargins = UIEdgeInsetsMake(0, 4, 0, 4);
-    box.layoutMarginsRelativeArrangement = YES;
+    box.spacing = 8.0;
     return box;
 }
 
@@ -4053,17 +4852,42 @@ didFinishDownloadingToURL:(NSURL *)location
                               OPFont(UIFontTextStyleFootnote, UIFontWeightRegular),
                               OPSecondaryLabelColor());
     [self.fileList addArrangedSubview:self.emptyLabel];
+    self.fileList.translatesAutoresizingMaskIntoConstraints = NO;
+
+    self.fileScroll = [[UIScrollView alloc] init];
+    self.fileScroll.translatesAutoresizingMaskIntoConstraints = NO;
+    self.fileScroll.alwaysBounceVertical = NO;
+    self.fileScroll.bounces = NO;
+    self.fileScroll.scrollEnabled = NO;
+    self.fileScroll.scrollsToTop = NO;
+    self.fileScroll.directionalLockEnabled = YES;
+    self.fileScroll.showsVerticalScrollIndicator = YES;
+    self.fileScroll.backgroundColor = [UIColor clearColor];
+    [self.fileScroll addSubview:self.fileList];
+    [NSLayoutConstraint activateConstraints:@[
+        [self.fileList.topAnchor constraintEqualToAnchor:self.fileScroll.contentLayoutGuide.topAnchor],
+        [self.fileList.leadingAnchor constraintEqualToAnchor:self.fileScroll.contentLayoutGuide.leadingAnchor],
+        [self.fileList.trailingAnchor constraintEqualToAnchor:self.fileScroll.contentLayoutGuide.trailingAnchor],
+        [self.fileList.bottomAnchor constraintEqualToAnchor:self.fileScroll.contentLayoutGuide.bottomAnchor],
+        [self.fileList.widthAnchor constraintEqualToAnchor:self.fileScroll.frameLayoutGuide.widthAnchor],
+    ]];
+    self.fileListMaxHeightConstraint =
+        [self.fileScroll.heightAnchor constraintLessThanOrEqualToConstant:320.0];
+    self.fileListMaxHeightConstraint.active = YES;
+    NSLayoutConstraint *fit = [self.fileScroll.heightAnchor constraintEqualToAnchor:self.fileList.heightAnchor];
+    fit.priority = 750.0;
+    fit.active = YES;
 
     UIButton *info = [UIButton buttonWithType:UIButtonTypeSystem];
-    if (@available(iOS 13.0, *)) {
-        [info setImage:[UIImage systemImageNamed:@"info.circle"] forState:UIControlStateNormal];
-    } else {
-        [info setTitle:@"?" forState:UIControlStateNormal];
-    }
+    UIImage *infoImage = [OPIconImage(@"info.circle", 22.0, OPAccentColor())
+        imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+    [info setImage:infoImage forState:UIControlStateNormal];
+    info.tintColor = OPAccentColor();
     [info addTarget:self action:@selector(showShareImportHelp) forControlEvents:UIControlEventTouchUpInside];
     [info setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     info.contentEdgeInsets = UIEdgeInsetsMake(10, 10, 10, 10);
     info.accessibilityLabel = T(@"从其他 App 分享导入");
+    info.accessibilityHint = T(@"查看导入帮助");
 
     UIStackView *headRow = [[UIStackView alloc] initWithArrangedSubviews:@[head, info]];
     headRow.axis = UILayoutConstraintAxisHorizontal;
@@ -4071,11 +4895,11 @@ didFinishDownloadingToURL:(NSURL *)location
     headRow.alignment = UIStackViewAlignmentCenter;
 
     UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:
-                        @[headRow, self.dropZone, self.fileList]];
+                        @[headRow, self.dropZone, self.fileScroll]];
     box.axis = UILayoutConstraintAxisVertical;
-    box.spacing = 12.0;
-    [box setCustomSpacing:14.0 afterView:headRow];
-    [box setCustomSpacing:14.0 afterView:self.dropZone];
+    box.spacing = 16.0;
+    [box setCustomSpacing:16.0 afterView:headRow];
+    [box setCustomSpacing:16.0 afterView:self.dropZone];
     return OPCard(box);
 }
 
@@ -4110,7 +4934,7 @@ didFinishDownloadingToURL:(NSURL *)location
     self.modeContainer.spacing = 8.0;
     self.modeContainer.translatesAutoresizingMaskIntoConstraints = NO;
 
-    self.modeHint = OPLabel(@"", OPFont(UIFontTextStyleCaption1, UIFontWeightRegular), OPSecondaryLabelColor());
+    self.modeHint = OPLabel(@"", OPFont(UIFontTextStyleSubheadline, UIFontWeightRegular), OPSecondaryLabelColor());
 
     self.shaderPackRow = [[OPSettingRow alloc] initWithFrame:CGRectZero];
     self.shaderPackRow.titleLabel.text = T(@"光影包");
@@ -4128,14 +4952,16 @@ didFinishDownloadingToURL:(NSURL *)location
     [self.compressionRow addTarget:self action:@selector(compressionTapped)
                   forControlEvents:UIControlEventTouchUpInside];
 
-    self.startButton = [self filledButton:@"开始处理" action:@selector(startTapped)];
+    self.classicStartButton = [self filledButton:@"开始处理" action:@selector(startTapped)];
+    self.classicStartButton.hidden = OPModernUIEnabled();
+    self.classicStartButton.accessibilityHint = T(@"处理当前选中的 IPA");
     self.detectButton = [self borderedButton:@"检测能否处理" action:@selector(detectTapped)];
 
     self.progress = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
     self.progress.translatesAutoresizingMaskIntoConstraints = NO;
     self.progress.progress = 0.0;
     self.progress.progressTintColor = OPAccentColor();
-    self.progress.trackTintColor = [UIColor colorWithWhite:0.90f alpha:1.0f];
+    self.progress.trackTintColor = OPProgressTrackColor();
     self.progress.layer.cornerRadius = 3.0;
     self.progress.clipsToBounds = YES;
     self.progress.hidden = YES;
@@ -4172,19 +4998,20 @@ didFinishDownloadingToURL:(NSURL *)location
 
     UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:
                         @[head, self.modeContainer, self.modeHint, self.shaderPackRow, self.bundleIDRow,
-                          self.compressionRow, self.startButton, self.detectButton, self.progress, self.statusLabel,
+                          self.compressionRow, self.classicStartButton, self.detectButton, self.progress, self.statusLabel,
                           self.logHeader, self.logView]];
     box.axis = UILayoutConstraintAxisVertical;
-    box.spacing = 12.0;
-    [box setCustomSpacing:10.0 afterView:head];
+    box.spacing = 16.0;
+    [box setCustomSpacing:8.0 afterView:head];
     [box setCustomSpacing:8.0 afterView:self.modeContainer];
-    [box setCustomSpacing:18.0 afterView:self.modeHint];   /* 用留白分组，不再用细线 */
+    [box setCustomSpacing:24.0 afterView:self.modeHint];   /* 用留白分组，不再用细线 */
+    [box setCustomSpacing:8.0 afterView:self.shaderPackRow];
     [box setCustomSpacing:8.0 afterView:self.bundleIDRow];
-    [box setCustomSpacing:14.0 afterView:self.compressionRow];
-    [box setCustomSpacing:8.0 afterView:self.startButton];
+    [box setCustomSpacing:16.0 afterView:self.compressionRow];
+    [box setCustomSpacing:8.0 afterView:self.classicStartButton];
     [box setCustomSpacing:16.0 afterView:self.detectButton];
     [box setCustomSpacing:8.0 afterView:self.progress];
-    [box setCustomSpacing:18.0 afterView:self.statusLabel];
+    [box setCustomSpacing:24.0 afterView:self.statusLabel];
     [box setCustomSpacing:8.0 afterView:self.logHeader];
     [self updateModeStyleForContentSize];
     [self updateModeHint];
@@ -4438,15 +5265,27 @@ didFinishDownloadingToURL:(NSURL *)location
     if (!self.modeControl || !self.modeButtons ||
         !self.modeNormalButton || !self.modeInjectButton || !self.modeShaderButton) return;
     BOOL accessibilityText = OPLargeTextLayout(self.traitCollection.preferredContentSizeCategory);
-    self.modeControl.hidden = accessibilityText;
-    self.modeButtons.hidden = !accessibilityText;
+    BOOL compact = CGRectGetWidth(self.view.bounds) < 520.0;
+    BOOL vertical = accessibilityText || compact;
+    if (!OPModernUIEnabled()) {
+        self.modeControl.hidden = NO;
+        self.modeButtons.hidden = YES;
+    } else {
+        self.modeControl.hidden = YES;
+        self.modeButtons.hidden = NO;
+        self.modeButtons.axis = vertical ? UILayoutConstraintAxisVertical : UILayoutConstraintAxisHorizontal;
+        self.modeButtons.distribution = vertical ? UIStackViewDistributionFill
+                                                 : UIStackViewDistributionFillEqually;
+        self.modeButtons.alignment = UIStackViewAlignmentFill;
+        self.modeButtons.spacing = 8.0;
+    }
     self.modeNormalButton.enabled = !self.busy;
     self.modeInjectButton.enabled = !self.busy;
     self.modeShaderButton.enabled = !self.busy;
     self.modeNormalButton.alpha = self.busy ? 0.45 : 1.0;
     self.modeInjectButton.alpha = self.busy ? 0.45 : 1.0;
     self.modeShaderButton.alpha = self.busy ? 0.45 : 1.0;
-    if (accessibilityText) [self updateModeChoiceStyles];
+    [self updateModeChoiceStyles];
 }
 
 - (void)updateModeHint
@@ -4507,10 +5346,16 @@ didFinishDownloadingToURL:(NSURL *)location
         self.logView.hidden = !self.logExpanded;
         [self.view layoutIfNeeded];
     };
+    void (^notify)(void) = ^{
+        if (UIAccessibilityIsVoiceOverRunning()) {
+            UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, self.logHeader);
+        }
+    };
     if (animated && !OPReduceMotionEnabled()) {
-        OPAnimateIOSS15(0.32, 0.22, 0, apply, nil);
+        OPAnimateIOSS15(0.32, 0.22, 0, apply, ^(BOOL finished) { notify(); });
     } else {
         apply();
+        notify();
     }
 }
 
@@ -4654,7 +5499,9 @@ didFinishDownloadingToURL:(NSURL *)location
                     [weakSelf sharePath:weakSelf.files[idx] fromRow:r];
                 }
             };
-            row.accessibilityLabel = row.titleLabel.text;
+            row.accessibilityLabel = [NSString stringWithFormat:@"%@, %@",
+                                      row.titleLabel.text ?: @"",
+                                      row.subLabel.text ?: @""];
             [self.fileList addArrangedSubview:row];
             [self.rows addObject:row];
             if (path != ipas.lastObject) {
@@ -4740,11 +5587,28 @@ didFinishDownloadingToURL:(NSURL *)location
         else [self.selection removeObject:path];
         [row setSelectedState:on animated:YES];
         [self updateBatchBar];
+        if (OPModernUIEnabled() && UIAccessibilityIsVoiceOverRunning()) {
+            UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, row);
+            UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification,
+                                            on ? T(@"已勾选") : T(@"未勾选"));
+        }
         return;
     }
-    self.selectedPath = path;
+    BOOL modern = OPModernUIEnabled();
+    if (modern && [path isEqualToString:self.selectedPath ?: @""]) {
+        /* 新 UI 单选：再次点击当前目标即取消选择。 */
+        self.selectedPath = nil;
+    } else {
+        self.selectedPath = path;
+    }
     [self syncSelectionAnimated:YES];
-    [self updateActionState];
+    if (modern) [self updateActionStateAnimated:YES];
+    else [self updateActionState];
+    if (modern && UIAccessibilityIsVoiceOverRunning()) {
+        UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, row);
+        UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification,
+                                        self.selectedPath.length ? T(@"已选择") : T(@"未选择"));
+    }
 }
 
 - (void)presentRowMenuForPath:(NSString *)path row:(OPFileRow *)row
@@ -4813,8 +5677,22 @@ didFinishDownloadingToURL:(NSURL *)location
             self.statusLabel.text = OPF(@"已选：%@", self.selectedPath.lastPathComponent);
         }
     }
+    if (self.workflowLabel) {
+        if (self.selectedPath.length) {
+            self.workflowLabel.text = self.busy
+                ? OPF(@"正在处理：%@", self.selectedPath.lastPathComponent)
+                : OPF(@"已选：%@", self.selectedPath.lastPathComponent);
+        } else {
+            self.workflowLabel.text = T(@"未选择");
+        }
+        BOOL accessibilityText =
+            UIContentSizeCategoryIsAccessibilityCategory(self.traitCollection.preferredContentSizeCategory);
+        self.workflowLabel.hidden = accessibilityText && self.selectedPath.length > 0;
+    }
     self.startButton.enabled = has;
     self.startButton.alpha = has ? 1.0 : 0.4;
+    self.classicStartButton.enabled = has;
+    self.classicStartButton.alpha = has ? 1.0 : 0.4;
     self.detectButton.enabled = has;
     self.detectButton.alpha = has ? 1.0 : 0.4;
 
@@ -4824,7 +5702,6 @@ didFinishDownloadingToURL:(NSURL *)location
         [UIApplication sharedApplication].idleTimerDisabled = !idle;
     }
     self.languageItem.enabled = idle;
-    self.githubItem.enabled = idle;
     self.modernUISwitch.enabled = idle;
     self.modernUISwitch.alpha = idle ? 1.0 : 0.45;
     self.modeControl.enabled = idle;
@@ -4867,6 +5744,12 @@ didFinishDownloadingToURL:(NSURL *)location
         self.detectButton.alpha = showStart ? (self.detectButton.enabled ? 1.0 : 0.4) : 1.0;
         self.statusLabel.hidden = !showStatus;
         self.statusLabel.alpha = 1.0;
+        self.workflowBar.hidden =
+            showBar || self.selectedPath.length == 0 || !OPModernUIEnabled();
+        self.workflowBar.alpha = 1.0;
+        self.workflowBar.transform = CGAffineTransformIdentity;
+        self.classicStartButton.hidden = showBar || OPModernUIEnabled();
+        self.classicStartButton.alpha = self.classicStartButton.enabled ? 1.0 : 0.4;
         self.batchBar.hidden = !showBar;
         self.batchBar.alpha = 1.0;
         self.batchBar.transform = CGAffineTransformIdentity;
@@ -4874,8 +5757,74 @@ didFinishDownloadingToURL:(NSURL *)location
         return;
     }
 
+    /* 新 UI 单选：未选择 IPA 时底部主操作条滑下去，选择后滑上来。 */
+    if (OPModernUIEnabled() && !showBar && !self.selecting && self.batchBar.hidden) {
+        BOOL shouldShow = self.selectedPath.length > 0;
+        BOOL barHidden = self.workflowBar.hidden;
+        BOOL barAtRest = !barHidden && self.workflowBar.alpha > 0.99 &&
+                         CGAffineTransformIsIdentity(self.workflowBar.transform);
+
+        self.startButton.hidden = NO;
+        self.startButton.alpha = self.startButton.enabled ? 1.0 : 0.4;
+        self.detectButton.hidden = NO;
+        self.detectButton.alpha = self.detectButton.enabled ? 1.0 : 0.4;
+        self.statusLabel.hidden = NO;
+        self.statusLabel.alpha = 1.0;
+        self.classicStartButton.hidden = YES;
+        self.classicStartButton.alpha = self.classicStartButton.enabled ? 1.0 : 0.4;
+
+        if ((!shouldShow && barHidden) || (shouldShow && barAtRest)) {
+            [self updateScrollInsets];
+            return;
+        }
+
+        CGFloat barHeight = MAX(64.0, CGRectGetHeight(self.workflowBar.bounds));
+        if (shouldShow) {
+            if (barHidden) {
+                self.workflowBar.hidden = NO;
+                self.workflowBar.alpha = 1.0;
+                self.workflowBar.transform = CGAffineTransformMakeTranslation(0, barHeight);
+            }
+            self.workflowBar.userInteractionEnabled = YES;
+            [UIView animateWithDuration:0.24
+                                  delay:0
+                                options:(UIViewAnimationOptionCurveEaseOut |
+                                         UIViewAnimationOptionBeginFromCurrentState |
+                                         UIViewAnimationOptionAllowUserInteraction)
+                             animations:^{
+                self.workflowBar.alpha = 1.0;
+                self.workflowBar.transform = CGAffineTransformIdentity;
+            } completion:^(BOOL finished) {
+                if (generation == self.selectionTransitionID) [self updateScrollInsets];
+            }];
+        } else {
+            self.workflowBar.userInteractionEnabled = NO;
+            [UIView animateWithDuration:0.20
+                                  delay:0
+                                options:(UIViewAnimationOptionCurveEaseIn |
+                                         UIViewAnimationOptionBeginFromCurrentState |
+                                         UIViewAnimationOptionAllowUserInteraction)
+                             animations:^{
+                self.workflowBar.alpha = 0.0;
+                self.workflowBar.transform =
+                    CGAffineTransformMakeTranslation(0, barHeight);
+            } completion:^(BOOL finished) {
+                if (generation != self.selectionTransitionID) return;
+                if (self.selectedPath.length > 0 || self.selecting) return;
+                self.workflowBar.hidden = YES;
+                self.workflowBar.alpha = 1.0;
+                self.workflowBar.transform = CGAffineTransformIdentity;
+                self.workflowBar.userInteractionEnabled = YES;
+                [self updateScrollInsets];
+            }];
+        }
+        return;
+    }
+
     if (showBar) {
         /* 进入多选：底部操作条滑入，主操作区和单文件状态淡出后再收起 */
+        self.workflowBar.hidden = YES;
+        self.classicStartButton.hidden = YES;
         if (self.batchBar.hidden) {
             self.batchBar.hidden = NO;
             self.batchBar.alpha = 0.0;
@@ -4925,6 +5874,11 @@ didFinishDownloadingToURL:(NSURL *)location
     }
 
     /* 退出多选：底部操作条滑出，主操作区和单文件状态淡入并展开 */
+    self.workflowBar.hidden = YES;
+    if (!OPModernUIEnabled()) {
+        self.classicStartButton.hidden = NO;
+        self.classicStartButton.alpha = self.classicStartButton.enabled ? 1.0 : 0.4;
+    }
     if (self.batchBar.hidden) {
         self.batchBar.hidden = NO;
         self.batchBar.alpha = 0.0;
@@ -4960,6 +5914,8 @@ didFinishDownloadingToURL:(NSURL *)location
         self.batchBar.hidden = YES;
         self.batchBar.alpha = 1.0;
         self.batchBar.transform = CGAffineTransformIdentity;
+        self.workflowBar.hidden =
+            (self.selectedPath.length == 0 || self.selecting || !OPModernUIEnabled());
         [self updateScrollInsets];
     });
 }
@@ -5083,6 +6039,100 @@ didFinishDownloadingToURL:(NSURL *)location
 
 /* ---- actions ---- */
 
+- (void)buildWorkflowBar
+{
+    UIView *bar = [[UIView alloc] init];
+    bar.translatesAutoresizingMaskIntoConstraints = NO;
+    bar.backgroundColor = OPCardBG();
+    bar.hidden = YES;
+    bar.layer.shadowColor = [UIColor blackColor].CGColor;
+    bar.layer.shadowOpacity = 0.10f;
+    bar.layer.shadowRadius = 12.0f;
+    bar.layer.shadowOffset = CGSizeMake(0, -3);
+    BOOL floating = OPModernUIEnabled();
+    CGFloat sideInset = 0.0;
+    CGFloat bottomInset = 0.0;
+    if (floating) {
+        sideInset = 16.0;
+        bottomInset = 8.0;
+        bar.layer.cornerRadius = 22.0;
+        if (@available(iOS 13.0, *)) bar.layer.cornerCurve = @"continuous";
+        bar.layer.shadowOpacity = 0.16f;
+        bar.layer.shadowRadius = 18.0f;
+        bar.layer.shadowOffset = CGSizeMake(0, -6);
+    }
+
+    self.workflowLabel = OPLabel(@"", OPFont(UIFontTextStyleSubheadline, UIFontWeightSemibold),
+                                 OPLabelColor());
+    self.workflowLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    self.workflowLabel.numberOfLines = 1;
+    [self.workflowLabel setContentHuggingPriority:UILayoutPriorityDefaultLow
+                                           forAxis:UILayoutConstraintAxisHorizontal];
+    [self.workflowLabel setContentCompressionResistancePriority:UILayoutPriorityDefaultHigh
+                                                         forAxis:UILayoutConstraintAxisHorizontal];
+
+    self.startButton = [self filledButton:@"开始处理" action:@selector(startTapped)];
+    self.startButton.accessibilityHint = T(@"处理当前选中的 IPA");
+    [self.startButton setContentHuggingPriority:UILayoutPriorityRequired
+                                         forAxis:UILayoutConstraintAxisHorizontal];
+    [self.startButton setContentCompressionResistancePriority:UILayoutPriorityRequired
+                                                       forAxis:UILayoutConstraintAxisHorizontal];
+
+    self.workflowRow = [[UIStackView alloc] initWithArrangedSubviews:
+                        @[self.workflowLabel, self.startButton]];
+    self.workflowRow.axis = UILayoutConstraintAxisHorizontal;
+    self.workflowRow.alignment = UIStackViewAlignmentCenter;
+    self.workflowRow.spacing = 16.0;
+    self.workflowRow.translatesAutoresizingMaskIntoConstraints = NO;
+    [bar addSubview:self.workflowRow];
+    [self.view addSubview:bar];
+
+    UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+    NSMutableArray<NSLayoutConstraint *> *constraints = [NSMutableArray arrayWithArray:@[
+        [self.workflowRow.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:16],
+        [self.workflowRow.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor constant:-16],
+        [self.workflowRow.topAnchor constraintEqualToAnchor:bar.topAnchor constant:8],
+        [self.workflowRow.bottomAnchor constraintEqualToAnchor:bar.bottomAnchor constant:-8],
+    ]];
+    if (floating) {
+        NSLayoutConstraint *width = [bar.widthAnchor constraintEqualToAnchor:self.view.widthAnchor
+                                                                   constant:-sideInset * 2.0];
+        width.priority = 999.0;
+        [constraints addObjectsFromArray:@[
+            [bar.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+            [bar.widthAnchor constraintLessThanOrEqualToConstant:720.0],
+            width,
+            [bar.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.view.leadingAnchor constant:sideInset],
+            [bar.trailingAnchor constraintLessThanOrEqualToAnchor:self.view.trailingAnchor constant:-sideInset],
+            [bar.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-bottomInset],
+        ]];
+    } else {
+        [constraints addObjectsFromArray:@[
+            [bar.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+            [bar.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+            [bar.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
+        ]];
+    }
+    [NSLayoutConstraint activateConstraints:constraints];
+    self.workflowBar = bar;
+    [self updateWorkflowBarLayoutForContentSize];
+}
+
+- (void)updateWorkflowBarLayoutForContentSize
+{
+    if (!self.workflowRow) return;
+    BOOL large = OPLargeTextLayout(self.traitCollection.preferredContentSizeCategory);
+    BOOL accessibilityText =
+        UIContentSizeCategoryIsAccessibilityCategory(self.traitCollection.preferredContentSizeCategory);
+    self.workflowLabel.hidden = accessibilityText && self.selectedPath.length > 0;
+    self.workflowRow.axis = large ? UILayoutConstraintAxisVertical : UILayoutConstraintAxisHorizontal;
+    self.workflowRow.alignment = large ? UIStackViewAlignmentFill : UIStackViewAlignmentCenter;
+    self.workflowRow.spacing = large ? 8.0 : 16.0;
+    self.workflowLabel.numberOfLines = 1;
+    self.workflowLabel.textAlignment = large ? NSTextAlignmentCenter : NSTextAlignmentLeft;
+    [self updateScrollInsets];
+}
+
 - (void)buildBatchBar
 {
     UIView *bar = [[UIView alloc] init];
@@ -5192,6 +6242,12 @@ didFinishDownloadingToURL:(NSURL *)location
     if (!self.selecting) [self.selection removeAllObjects];
     [self syncRowsForSelecting];
     [self updateActionStateAnimated:YES];
+    if (OPModernUIEnabled() && UIAccessibilityIsVoiceOverRunning()) {
+        UIView *target = self.selecting ? self.batchBar : (self.workflowBar ?: self.view);
+        UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification, target);
+        UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification,
+                                        self.selecting ? T(@"多选模式") : T(@"单选模式"));
+    }
 }
 
 - (void)syncRowsForSelecting
@@ -5985,7 +7041,9 @@ static NSArray<NSDictionary<NSString *, id> *> *OPShaderDetectSections(
         }
         weakSelf.debugShareButton.hidden = YES;
         weakSelf.debugClearButton.hidden = YES;
-        [weakSelf appendLog:T(@"调试日志已清理")];
+        NSString *done = T(@"调试日志已清理");
+        [weakSelf appendLog:done];
+        [weakSelf announce:done];
     };
     return sheet;
 }
@@ -6009,7 +7067,9 @@ static NSArray<NSDictionary<NSString *, id> *> *OPShaderDetectSections(
         }
         weakSelf.debugShareButton.hidden = YES;
         weakSelf.debugClearButton.hidden = YES;
-        [weakSelf appendLog:T(@"调试日志已清理")];
+        NSString *done = T(@"调试日志已清理");
+        [weakSelf appendLog:done];
+        [weakSelf announce:done];
     }]];
     [a addAction:[UIAlertAction actionWithTitle:T(@"取消") style:UIAlertActionStyleCancel handler:nil]];
     if (a.popoverPresentationController) {
@@ -6059,27 +7119,29 @@ static NSArray<NSDictionary<NSString *, id> *> *OPShaderDetectSections(
     self.modernUISwitch = [[UISwitch alloc] init];
     self.modernUISwitch.on = OPModernUIEnabled();
     self.modernUISwitch.accessibilityLabel = T(@"新 UI 风格");
+    self.modernUISwitch.accessibilityHint = T(@"关闭后立即恢复旧版样式，选择会被记住");
     [self.modernUISwitch addTarget:self action:@selector(modernUIToggled)
                   forControlEvents:UIControlEventValueChanged];
 
     UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[title, self.modernUISwitch]];
     row.axis = UILayoutConstraintAxisHorizontal;
     row.alignment = UIStackViewAlignmentCenter;
-    row.spacing = 12.0;
+    row.spacing = 16.0;
 
     UILabel *hint = OPLabel(@"关闭后立即恢复旧版样式，选择会被记住。",
-                            OPFont(UIFontTextStyleFootnote, UIFontWeightRegular),
+                            OPFont(UIFontTextStyleSubheadline, UIFontWeightRegular),
                             OPSecondaryLabelColor());
 
     UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:@[head, row, hint]];
     box.axis = UILayoutConstraintAxisVertical;
-    box.spacing = 10.0;
-    [box setCustomSpacing:12.0 afterView:head];
+    box.spacing = 16.0;
+    [box setCustomSpacing:8.0 afterView:head];
     return OPCard(box);
 }
 
 - (void)modernUIToggled
 {
+    if (!OPSupportsNewUIStyle() || !self.modernUISwitch) return;
     if (self.busy) {
         self.modernUISwitch.on = OPModernUIEnabled();
         return;
@@ -6101,15 +7163,17 @@ static NSArray<NSDictionary<NSString *, id> *> *OPShaderDetectSections(
 
     self.debugSwitch = [[UISwitch alloc] init];
     self.debugSwitch.on = [[NSUserDefaults standardUserDefaults] boolForKey:@"OPDebugEnabled"];
+    self.debugSwitch.accessibilityLabel = T(@"记录调试日志");
+    self.debugSwitch.accessibilityHint = T(@"开启后把日志写入 App 内部的 OreUI-Debug.log");
     [self.debugSwitch addTarget:self action:@selector(debugToggled) forControlEvents:UIControlEventValueChanged];
 
     UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[title, self.debugSwitch]];
     row.axis = UILayoutConstraintAxisHorizontal;
     row.alignment = UIStackViewAlignmentCenter;
-    row.spacing = 12.0;
+    row.spacing = 16.0;
 
     UILabel *hint = OPLabel(@"开启后会把日志写进 App 内部的 OreUI-Debug.log；出问题时点下面「分享日志」发出来。",
-                            OPFont(UIFontTextStyleFootnote, UIFontWeightRegular), OPSecondaryLabelColor());
+                            OPFont(UIFontTextStyleSubheadline, UIFontWeightRegular), OPSecondaryLabelColor());
 
     self.debugShareButton = [[OPLinkRow alloc] initWithFrame:CGRectZero];
     self.debugShareButton.titleLabel.text = T(@"分享日志");
@@ -6123,10 +7187,18 @@ static NSArray<NSDictionary<NSString *, id> *> *OPShaderDetectSections(
                      forControlEvents:UIControlEventTouchUpInside];
     self.debugClearButton.hidden = self.debugShareButton.hidden;
 
+    UILabel *version = OPLabel([NSString stringWithFormat:@"%@ %@", T(@"版本"),
+                                OPAppVersionDisplayString()],
+                               OPFont(UIFontTextStyleFootnote, UIFontWeightRegular),
+                               OPSecondaryLabelColor());
+
     UIStackView *box = [[UIStackView alloc] initWithArrangedSubviews:
-                        @[head, row, hint, self.debugShareButton, self.debugClearButton]];
+                        @[head, row, hint, self.debugShareButton, self.debugClearButton, version]];
     box.axis = UILayoutConstraintAxisVertical;
-    box.spacing = 10.0;
+    box.spacing = 16.0;
+    [box setCustomSpacing:8.0 afterView:head];
+    [box setCustomSpacing:8.0 afterView:hint];
+    [box setCustomSpacing:8.0 afterView:self.debugClearButton];
     return OPCard(box);
 }
 
@@ -6136,7 +7208,9 @@ static NSArray<NSDictionary<NSString *, id> *> *OPShaderDetectSections(
     BOOL hasLog = [[NSFileManager defaultManager] fileExistsAtPath:OPDebugPath()];
     self.debugShareButton.hidden = !hasLog;
     self.debugClearButton.hidden = !hasLog;
-    [self appendLog:self.debugSwitch.isOn ? T(@"调试已开启") : T(@"调试已关闭")];
+    NSString *message = self.debugSwitch.isOn ? T(@"调试已开启") : T(@"调试已关闭");
+    [self appendLog:message];
+    [self announce:message];
 }
 
 - (void)shareDebugTapped
@@ -6156,20 +7230,20 @@ static NSArray<NSDictionary<NSString *, id> *> *OPShaderDetectSections(
 {
     UIView *v = [[UIView alloc] init];
     v.translatesAutoresizingMaskIntoConstraints = NO;
-    v.backgroundColor = [UIColor colorWithWhite:0.5 alpha:0.20];
+    v.backgroundColor = OPSeparatorColor();
     [v.heightAnchor constraintEqualToConstant:0.5].active = YES;
     return v;
 }
 
 - (UIView *)creditsInfoRow:(NSString *)title value:(NSString *)value
 {
-    UILabel *t = OPLabel(title, OPFont(UIFontTextStyleCaption1, UIFontWeightSemibold),
+    UILabel *t = OPLabel(title, OPFont(UIFontTextStyleSubheadline, UIFontWeightSemibold),
                          OPSecondaryLabelColor());
-    UILabel *v = OPLabel(value, OPFont(UIFontTextStyleFootnote, UIFontWeightRegular), OPLabelColor());
+    UILabel *v = OPLabel(value, OPFont(UIFontTextStyleSubheadline, UIFontWeightRegular), OPLabelColor());
     UIStackView *h = [[UIStackView alloc] initWithArrangedSubviews:@[t, v]];
     h.axis = UILayoutConstraintAxisHorizontal;
     h.alignment = UIStackViewAlignmentTop;
-    h.spacing = 12.0;
+    h.spacing = 16.0;
     [t.widthAnchor constraintEqualToAnchor:h.widthAnchor multiplier:0.40].active = YES;
     return h;
 }
@@ -6202,25 +7276,6 @@ static NSArray<NSDictionary<NSString *, id> *> *OPShaderDetectSections(
     [self presentViewController:a animated:YES completion:nil];
 }
 
-
-- (UIBarButtonItem *)githubBarItem
-{
-    UIImage *logo = [UIImage imageNamed:@"GitHub"] ?: [UIImage imageNamed:@"GitHub.png"];
-    UIBarButtonItem *item;
-    if (logo) {
-        item = [[UIBarButtonItem alloc] initWithImage:OPBarIcon(logo, 22.0)
-                                                style:UIBarButtonItemStylePlain
-                                               target:self
-                                               action:@selector(openRepo)];
-    } else {
-        item = [[UIBarButtonItem alloc] initWithTitle:@"GitHub"
-                                                style:UIBarButtonItemStylePlain
-                                               target:self
-                                               action:@selector(openRepo)];
-    }
-    item.accessibilityLabel = @"GitHub";
-    return item;
-}
 
 - (void)showShareImportHelp
 {
@@ -6504,7 +7559,7 @@ static NSArray<NSDictionary<NSString *, id> *> *OPShaderDetectSections(
                                 T(@"（砸壳为我们提供调试、适配机会）"))],
     ]];
     info.axis = UILayoutConstraintAxisVertical;
-    info.spacing = 10.0;
+    info.spacing = 16.0;
 
     NSArray<OPLinkRow *> *links = @[
         [self creditsRow:@"奕帆雨顺的 B 站空间" url:@"https://space.bilibili.com/498528472/"
@@ -6542,9 +7597,10 @@ static NSArray<NSDictionary<NSString *, id> *> *OPShaderDetectSections(
                           self.creditsLinksBox, [self hairline], about]];
     box.axis = UILayoutConstraintAxisVertical;
     box.spacing = 0.0;
-    [box setCustomSpacing:12.0 afterView:head];
-    [box setCustomSpacing:12.0 afterView:info];
+    [box setCustomSpacing:8.0 afterView:head];
+    [box setCustomSpacing:8.0 afterView:info];
     [box setCustomSpacing:0.0 afterView:self.creditsLinksBox];
+    OPAddCardFiller(box);
     return OPCard(box);
 }
 
@@ -6571,6 +7627,10 @@ static NSArray<NSDictionary<NSString *, id> *> *OPShaderDetectSections(
             open ? CGAffineTransformMakeRotation(M_PI_2) : CGAffineTransformIdentity;
         self.creditsToggleRow.titleLabel.text = nextTitle;
         [self.view layoutIfNeeded];
+        if (UIAccessibilityIsVoiceOverRunning()) {
+            UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification,
+                                            self.creditsToggleRow);
+        }
         return;
     }
     [UIView animateWithDuration:0.28
@@ -6590,7 +7650,12 @@ static NSArray<NSDictionary<NSString *, id> *> *OPShaderDetectSections(
                            options:UIViewAnimationOptionTransitionCrossDissolve
                         animations:^{
             self.creditsToggleRow.titleLabel.text = nextTitle;
-        } completion:nil];
+        } completion:^(BOOL finished) {
+            if (UIAccessibilityIsVoiceOverRunning()) {
+                UIAccessibilityPostNotification(UIAccessibilityLayoutChangedNotification,
+                                                self.creditsToggleRow);
+            }
+        }];
     }];
 }
 
@@ -6679,16 +7744,16 @@ static NSArray<NSDictionary<NSString *, id> *> *OPShaderDetectSections(
             [self.navigationController setViewControllers:@[vc] animated:NO];
             [vc.view layoutIfNeeded];
         }];
+        if (UIAccessibilityIsVoiceOverRunning()) {
+            UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, vc.view);
+        }
     });
 }
 
 - (void)showAbout
 {
-    NSDictionary *info = [[NSBundle mainBundle] infoDictionary];
     OPAboutSheet *sheet = [[OPAboutSheet alloc] init];
-    sheet.versionText = [NSString stringWithFormat:@"%@ (%@)",
-                         info[@"CFBundleShortVersionString"] ?: @"?",
-                         info[@"CFBundleVersion"] ?: @"?"];
+    sheet.versionText = OPAppVersionDisplayString();
     sheet.modalPresentationStyle = UIModalPresentationFormSheet;
     [self presentViewController:sheet animated:YES completion:nil];
 }
@@ -6782,6 +7847,7 @@ static NSArray<NSDictionary<NSString *, id> *> *OPShaderDetectSections(
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions
 {
     OPInstallExceptionLogger();
+    OPMigrateSettingsIfNeeded();
     if ([[NSUserDefaults standardUserDefaults] boolForKey:@"OPDebugEnabled"]) {
         gOPDebugOn = YES;
         gOPDebugStart = CFAbsoluteTimeGetCurrent();
@@ -7242,6 +8308,51 @@ static int runUpdateParseTest(void)
     return 0;
 }
 
+static int runSettingsMigrationTest(void)
+{
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    NSArray<NSString *> *keys = @[kOPModernUIStyleKey, @"OPDebugEnabled", @"OPLastMode",
+                                  @"OPCompressionLevel", @"OPBundleID",
+                                  @"OPSettingsSchemaVersion", @"OPLastVersion"];
+    NSMutableDictionary<NSString *, id> *old = [NSMutableDictionary dictionary];
+    for (NSString *key in keys) {
+        id value = [d objectForKey:key];
+        if (value) old[key] = value;
+    }
+
+    [d removeObjectForKey:@"OPSettingsSchemaVersion"];
+    [d removeObjectForKey:@"OPLastVersion"];
+    [d setBool:NO forKey:kOPModernUIStyleKey];
+    [d setBool:YES forKey:@"OPDebugEnabled"];
+    [d setInteger:OPShaderModeIndex forKey:@"OPLastMode"];
+    [d setInteger:9 forKey:@"OPCompressionLevel"];
+    [d setObject:@"com.example.migrationtest" forKey:@"OPBundleID"];
+
+    OPMigrateSettingsIfNeeded();
+
+    NSString *expectedVersion = [[NSBundle mainBundle] infoDictionary][@"CFBundleShortVersionString"] ?: @"";
+    BOOL preservedStyle = [d objectForKey:kOPModernUIStyleKey] && ![d boolForKey:kOPModernUIStyleKey];
+    BOOL preservedDebug = [d boolForKey:@"OPDebugEnabled"];
+    BOOL preservedMode = [d integerForKey:@"OPLastMode"] == OPShaderModeIndex;
+    BOOL preservedCompression = [d integerForKey:@"OPCompressionLevel"] == 9;
+    BOOL preservedBundle = [[d stringForKey:@"OPBundleID"] isEqualToString:@"com.example.migrationtest"];
+    BOOL schemaOK = [d integerForKey:@"OPSettingsSchemaVersion"] == 1;
+    BOOL versionOK = [[d stringForKey:@"OPLastVersion"] isEqualToString:expectedVersion];
+    BOOL ok = preservedStyle && preservedDebug && preservedMode && preservedCompression &&
+              preservedBundle && schemaOK && versionOK;
+    printf("settings migration: style=%d debug=%d mode=%d compression=%d bundle=%d schema=%ld lastVersion=%s ok=%d\n",
+           preservedStyle, preservedDebug, preservedMode, preservedCompression, preservedBundle,
+           (long)[d integerForKey:@"OPSettingsSchemaVersion"],
+           ([d stringForKey:@"OPLastVersion"] ?: @"(nil)").UTF8String, ok);
+
+    for (NSString *key in keys) {
+        if (old[key]) [d setObject:old[key] forKey:key];
+        else [d removeObjectForKey:key];
+    }
+    [d synchronize];
+    return ok ? 0 : 1;
+}
+
 static int runTrollStoreURLTest(const char *path)
 {
     NSString *fileURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]].absoluteString;
@@ -7370,10 +8481,7 @@ static int runAboutDemo(int argc, char *argv[])
     CGFloat h = (CGFloat)atof(argv[3]);
     NSString *out = [NSString stringWithUTF8String:argv[4]];
     OPAboutSheet *sheet = [[OPAboutSheet alloc] init];
-    NSDictionary *info = [[NSBundle mainBundle] infoDictionary];
-    sheet.versionText = [NSString stringWithFormat:@"%@ (%@)",
-                         info[@"CFBundleShortVersionString"] ?: @"?",
-                         info[@"CFBundleVersion"] ?: @"?"];
+    sheet.versionText = OPAppVersionDisplayString();
     UIWindow *win = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, w, h)];
     win.rootViewController = sheet;
     [win makeKeyAndVisible];
@@ -7459,13 +8567,30 @@ static int runSnapshot(int argc, char *argv[])
     BOOL demo = (argc > 6 && strcmp(argv[6], "demo") == 0);
 
     OPViewController *vc = [[OPViewController alloc] init];
-    if (demo) vc.demoFiles = @[@"Minecraft_1.26.70.ipa", @"Minecraft_1.21.0_No_oreui.ipa"];
+    if (demo) {
+        NSInteger demoCount = 2;
+        const char *countEnv = getenv("OP_DEMO_COUNT");
+        if (countEnv && *countEnv) demoCount = MAX(1, atoi(countEnv));
+        NSMutableArray<NSString *> *files = [NSMutableArray array];
+        for (NSInteger i = 0; i < demoCount; i++) {
+            if (i == demoCount - 1 && demoCount > 1) {
+                [files addObject:@"Minecraft_1.21.0_No_oreui.ipa"];
+            } else {
+                [files addObject:[NSString stringWithFormat:@"Minecraft_1.26.%ld.ipa", (long)(70 - (i % 10))]];
+            }
+        }
+        vc.demoFiles = files;
+    }
 
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
     if (@available(iOS 11.0, *)) nav.navigationBar.prefersLargeTitles = YES;
 
     UIWindow *win = [[UIWindow alloc] initWithFrame:CGRectMake(0, 0, w, h)];
     win.rootViewController = nav;
+    if (@available(iOS 13.0, *)) {
+        if (getenv("OP_DARK")) win.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+        else if (getenv("OP_LIGHT")) win.overrideUserInterfaceStyle = UIUserInterfaceStyleLight;
+    }
     UITraitCollection *previewTextTraits = nil;
     if (getenv("OP_TEXT_SIZE")) {
         NSString *size = [NSString stringWithUTF8String:getenv("OP_TEXT_SIZE")];
@@ -7562,6 +8687,14 @@ static int runSnapshot(int argc, char *argv[])
             [vc updateActionState];
         }
     }
+    if (getenv("OP_SINGLE_CLEAR")) {
+        NSUInteger idx = [vc.files indexOfObject:vc.selectedPath ?: @""];
+        if (idx != NSNotFound && idx < vc.rows.count) {
+            [vc rowTapped:vc.rows[idx]];
+            [[NSRunLoop currentRunLoop] runUntilDate:
+                [NSDate dateWithTimeIntervalSinceNow:0.35]];
+        }
+    }
     if (getenv("OP_START")) {
         [vc startTapped];
         NSDate *limit = [NSDate dateWithTimeIntervalSinceNow:180.0];
@@ -7571,7 +8704,7 @@ static int runSnapshot(int argc, char *argv[])
         }
         [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.8]];
     }
-    if (getenv("OP_TOGGLE_MODERN_UI")) {
+    if (getenv("OP_TOGGLE_MODERN_UI") && vc.modernUISwitch) {
         vc.modernUISwitch.on = !vc.modernUISwitch.on;
         [vc modernUIToggled];
         [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:1.0]];
@@ -7634,10 +8767,7 @@ static int runSnapshot(int argc, char *argv[])
     [nav.view layoutIfNeeded];
     if (getenv("OP_ABOUT")) {
         OPAboutSheet *sheet = [[OPAboutSheet alloc] init];
-        NSDictionary *info = [[NSBundle mainBundle] infoDictionary];
-        sheet.versionText = [NSString stringWithFormat:@"%@ (%@)",
-                             info[@"CFBundleShortVersionString"] ?: @"?",
-                             info[@"CFBundleVersion"] ?: @"?"];
+        sheet.versionText = OPAppVersionDisplayString();
         [nav addChildViewController:sheet];
         sheet.view.frame = CGRectMake(w * 0.18, h * 0.08, w * 0.64, h * 0.84);
         [nav.view addSubview:sheet.view];
@@ -8004,6 +9134,9 @@ int main(int argc, char *argv[])
         }
         if (argc >= 2 && strcmp(argv[1], "updateparsetest") == 0) {
             return runUpdateParseTest();
+        }
+        if (argc >= 2 && strcmp(argv[1], "settingsmigrationtest") == 0) {
+            return runSettingsMigrationTest();
         }
         if (argc >= 4 && strcmp(argv[1], "downloadtest") == 0) {
             return runDownloadTest(argv[2], argv[3]);
