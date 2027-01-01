@@ -5,6 +5,7 @@
 #include "zipipa.h"
 
 #include <limits.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -503,13 +504,57 @@ static NSString * _Nullable OPStripJSONComments(NSString *text)
     return report;
 }
 
+static int OPExportCancelled(void *context, uint64_t done, uint64_t total)
+{
+    BOOL (*check)(void) = *(BOOL (**)(void))context;
+    return check();
+}
+
+static BOOL OPCopyShader(NSString *source, NSString *partial, BOOL (*cancelled)(void), BOOL *wasCancelled)
+{
+    FILE *in = fopen(source.fileSystemRepresentation, "rb");
+    if (!in) return NO;
+    FILE *out = fopen(partial.fileSystemRepresentation, "wbx");
+    BOOL ok = out != NULL;
+    unsigned char buf[65536];
+    while (ok) {
+        if (cancelled()) { *wasCancelled = YES; break; }
+        size_t n = fread(buf, 1, sizeof(buf), in);
+        if (n && fwrite(buf, 1, n, out) != n) ok = NO;
+        if (n < sizeof(buf)) {
+            if (ferror(in)) ok = NO;
+            break;
+        }
+    }
+    if (fclose(in) != 0) ok = NO;
+    if (out && fclose(out) != 0) ok = NO;
+    return ok && !*wasCancelled;
+}
+
+// 最后一次检查是取消截止点。开始正式保存后不撤销已发布的文件。
+static BOOL OPPublishShader(NSString *partial, NSString *dest, BOOL (*cancelled)(void),
+                            BOOL *wasCancelled, NSString **errorOut)
+{
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSError *error = nil;
+    BOOL stopped = cancelled();
+    *wasCancelled = stopped;
+    if (!stopped && [fm moveItemAtPath:partial toPath:dest error:&error]) return YES;
+    [fm removeItemAtPath:partial error:NULL];
+    OPSetError(errorOut, stopped ? @"已取消" : error.localizedDescription);
+    return NO;
+}
+
 + (nullable OPShaderExportResult *)exportPack:(NSString *)packPath
                                   toDirectory:(NSString *)directory
                                 targetVersion:(NSString *)targetVersion
                         targetMaterialVersion:(uint64_t)targetMaterialVersion
                       targetFormatIteration:(int)targetFormatIteration
+                                  cancelled:(BOOL (*)(void))cancelled
+                               wasCancelled:(BOOL *)wasCancelled
                                         error:(NSString * _Nullable * _Nullable)errorOut
 {
+    *wasCancelled = NO;
     NSFileManager *fm = [NSFileManager defaultManager];
     if (![fm fileExistsAtPath:packPath]) {
         OPSetError(errorOut, @"源光影包不存在");
@@ -530,9 +575,8 @@ static NSString * _Nullable OPStripJSONComments(NSString *text)
         dest = [directory stringByAppendingPathComponent:
                 [NSString stringWithFormat:@"%@_ios_%@_%d.mcpack", stem, version, n++]];
     }
-    NSError *e = nil;
-    NSString *partial = [dest stringByAppendingString:@".partial"];
-    [fm removeItemAtPath:partial error:NULL];
+    NSString *partial = [directory stringByAppendingPathComponent:
+                         [NSUUID.UUID.UUIDString stringByAppendingString:@".partial"]];
 
     zip_reader scan;
     memset(&scan, 0, sizeof(scan));
@@ -544,6 +588,7 @@ static NSString * _Nullable OPStripJSONComments(NSString *text)
     BOOL needsConversion = NO;
     NSString *decisionError = nil;
     for (size_t i = 0; i < scan.n && !decisionError; i++) {
+        if (cancelled()) { *wasCancelled = YES; decisionError = @"已取消"; break; }
         const char *entryName = scan.ents[i].name;
         if (!OPIsRendererPath(entryName)) continue;
         size_t l = strlen(entryName);
@@ -575,17 +620,12 @@ static NSString * _Nullable OPStripJSONComments(NSString *text)
     result.convertedMaterialCount = 0;
 
     if (!needsConversion) {
-        if (![fm copyItemAtPath:packPath toPath:partial error:&e]) {
-            OPSetError(errorOut, [NSString stringWithFormat:@"复制光影包失败：%@",
-                                  e.localizedDescription ?: @"未知错误"]);
-            return nil;
-        }
-        if (![fm moveItemAtPath:partial toPath:dest error:&e]) {
+        if (!OPCopyShader(packPath, partial, cancelled, wasCancelled)) {
             [fm removeItemAtPath:partial error:NULL];
-            OPSetError(errorOut, [NSString stringWithFormat:@"复制光影包失败：%@",
-                                  e.localizedDescription ?: @"未知错误"]);
+            OPSetError(errorOut, *wasCancelled ? @"已取消" : @"复制光影包失败");
             return nil;
         }
+        if (!OPPublishShader(partial, dest, cancelled, wasCancelled, errorOut)) return nil;
         return result;
     }
 
@@ -600,10 +640,13 @@ static NSString * _Nullable OPStripJSONComments(NSString *text)
     char werr[512] = {0};
     if (zw_open(&zw, partial.fileSystemRepresentation, werr, sizeof(werr)) != 0) {
         zip_close(&zr);
+        [fm removeItemAtPath:partial error:NULL];
         OPSetError(errorOut, [NSString stringWithFormat:@"无法创建光影包：%s", werr]);
         return nil;
     }
     zw_set_compression(&zw, 6);
+    zw_set_progress(&zw, OPExportCancelled, &cancelled);
+    zw_set_copy_progress(&zw, OPExportCancelled, &cancelled, 0, UINT64_MAX);
 
     NSUInteger converted = 0;
     NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
@@ -611,6 +654,7 @@ static NSString * _Nullable OPStripJSONComments(NSString *text)
     char rerr[512] = {0};
     int rc = 0;
     for (size_t i = 0; i < zr.n && rc == 0; i++) {
+        if (cancelled()) { rc = -1; break; }
         const char *entryName = zr.ents[i].name;
         BOOL isMaterial = OPIsRendererPath(entryName);
         if (isMaterial) {
@@ -654,6 +698,7 @@ static NSString * _Nullable OPStripJSONComments(NSString *text)
             rc = -1;
             break;
         }
+        if (cancelled()) { free(convertedData); rc = -1; break; }
         NSData *outData = [NSData dataWithBytesNoCopy:convertedData
                                                length:convertedLen
                                          freeWhenDone:YES];
@@ -672,6 +717,11 @@ static NSString * _Nullable OPStripJSONComments(NSString *text)
     zip_close(&zr);
     [fm removeItemAtPath:tmpPath error:NULL];
 
+    if (cancelled()) {
+        *wasCancelled = YES;
+        OPSetError(errorOut, @"已取消");
+        rc = -1;
+    }
     if (rc == 0) {
         if (zw_finish(&zw, werr, sizeof(werr)) != 0) rc = -1;
     }
@@ -684,17 +734,15 @@ static NSString * _Nullable OPStripJSONComments(NSString *text)
         }
         return nil;
     }
-    if (fclose(zw.f) != 0) { zw.f = NULL; }
+    int closeResult = fclose(zw.f);
     zw.f = NULL;
-    free(zw.cd);
-    free(zw.copybuf);
-    if (![fm moveItemAtPath:partial toPath:dest error:&e]) {
+    zw_abort(&zw);
+    if (closeResult != 0) {
         [fm removeItemAtPath:partial error:NULL];
-        OPSetError(errorOut, [NSString stringWithFormat:@"复制光影包失败：%@",
-                              e.localizedDescription ?: @"未知错误"]);
+        OPSetError(errorOut, @"关闭光影包失败");
         return nil;
     }
-    result.path = dest;
+    if (!OPPublishShader(partial, dest, cancelled, wasCancelled, errorOut)) return nil;
     result.convertedMaterialCount = converted;
     return result;
 }

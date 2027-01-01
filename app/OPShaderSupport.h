@@ -50,6 +50,8 @@ NS_ASSUME_NONNULL_BEGIN
                                 targetVersion:(NSString *)targetVersion
                         targetMaterialVersion:(uint64_t)targetMaterialVersion
                       targetFormatIteration:(int)targetFormatIteration
+                                  cancelled:(BOOL (*)(void))cancelled
+                               wasCancelled:(BOOL *)wasCancelled
                                         error:(NSString * _Nullable * _Nullable)errorOut;
 + (NSArray<NSDictionary<NSString *, id> *> *)nestedPacksInWrapper:(NSString *)packPath
                                                               error:(NSString * _Nullable * _Nullable)errorOut;

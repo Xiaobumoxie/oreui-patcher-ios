@@ -18,6 +18,10 @@
 #include <string.h>
 #include <stdlib.h>
 #include <sys/utsname.h>
+#include <sys/stat.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdio.h>
 
 #include "macho.h"
 #include "inject.h"
@@ -1047,8 +1051,37 @@ static NSArray<NSString *> *OPHynisLoaderPaths(void)
 - (void)engineProgress:(float)progress status:(NSString *)status;
 @end
 
+static NSString *OPProductSuffix(BOOL removeOreUI, BOOL injecting)
+{
+    if (removeOreUI) return injecting ? @"_No_oreui_all" : @"_No_oreui";
+    return injecting ? @"_shader" : @"_repack";
+}
+
+static NSString *OPProductKind(NSString *name)
+{
+    if (![name.pathExtension.lowercaseString isEqualToString:@"ipa"]) return nil;
+    NSString *stem = name.stringByDeletingPathExtension;
+    NSRange split = [stem rangeOfString:@"_" options:NSBackwardsSearch];
+    if (split.location != NSNotFound) {
+        NSString *number = [stem substringFromIndex:NSMaxRange(split)];
+        NSCharacterSet *digits = [NSCharacterSet characterSetWithCharactersInString:@"0123456789"];
+        if (![number hasPrefix:@"0"] && number.integerValue >= 2 && number.integerValue <= INT_MAX &&
+            [number rangeOfCharacterFromSet:digits.invertedSet].location == NSNotFound) {
+            stem = [stem substringToIndex:split.location];
+        }
+    }
+    for (int flags = 0; flags < 4; flags++) {
+        NSString *suffix = OPProductSuffix(flags & 2, flags & 1);
+        if ([stem hasSuffix:suffix]) return suffix;
+    }
+    return nil;
+}
+
 @interface OPEngine : NSObject
+@property (nonatomic, copy) NSString *cliDestination;
+@property (nonatomic, assign) BOOL pendingShaderExport;
 @property (nonatomic, weak) id<OPEngineDelegate> delegate;
+@property (nonatomic, strong) NSMutableArray<NSString *> *extensionPlists;
 @property (nonatomic, copy) NSString *workBinary;
 @property (nonatomic, copy) NSString *workPlist;
 @property (nonatomic, assign) BOOL cancelled;
@@ -1145,15 +1178,23 @@ static int OPZipProgressCallback(void *ctx, uint64_t done, uint64_t total)
 
 - (void)progress:(float)p status:(NSString *)s
 {
+    if (self.pendingShaderExport) p = MIN(p, 0.99f);
     id<OPEngineDelegate> d = self.delegate;
     if (d && [d respondsToSelector:@selector(engineProgress:status:)]) [d engineProgress:p status:s];
 }
 
-- (NSString *)fail:(NSString *)msg error:(NSString **)errorOut
+- (void)cleanupWorkFiles
 {
     NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *path in self.extensionPlists) [fm removeItemAtPath:path error:NULL];
+    self.extensionPlists = nil;
     if (self.workBinary) { [fm removeItemAtPath:self.workBinary error:NULL]; self.workBinary = nil; }
     if (self.workPlist)  { [fm removeItemAtPath:self.workPlist error:NULL];  self.workPlist = nil; }
+}
+
+- (NSString *)fail:(NSString *)msg error:(NSString **)errorOut
+{
+    [self cleanupWorkFiles];
     if (errorOut) *errorOut = msg;
     return nil;
 }
@@ -1236,7 +1277,8 @@ static int OPZipProgressCallback(void *ctx, uint64_t done, uint64_t total)
     NSString *appDir = [NSString stringWithUTF8String:zr.ents[plistIdx].name];
     appDir = [appDir stringByDeletingLastPathComponent];
 
-    self.workPlist = [NSTemporaryDirectory() stringByAppendingPathComponent:@"op_info.plist"];
+    NSString *workID = NSUUID.UUID.UUIDString;
+    self.workPlist = [NSTemporaryDirectory() stringByAppendingPathComponent:[workID stringByAppendingString:@".plist"]];
     [[NSFileManager defaultManager] removeItemAtPath:self.workPlist error:NULL];
     if (zip_extract(&zr, (size_t)plistIdx, self.workPlist.fileSystemRepresentation, err, sizeof(err)) != 0) {
         zip_close(&zr);
@@ -1303,12 +1345,14 @@ static int OPZipProgressCallback(void *ctx, uint64_t done, uint64_t total)
 
         // 扩展（.appex）也要跟着改，否则会被当成原 App 的一部分
         NSString *pluginPrefix = [appDir stringByAppendingString:@"/PlugIns/"];
+        self.extensionPlists = [NSMutableArray array];
         int extIndex = 0;
         for (size_t i = 0; i < zr.n; i++) {
             NSString *n = [NSString stringWithUTF8String:zr.ents[i].name];
             if (![n hasPrefix:pluginPrefix] || ![n hasSuffix:@"/Info.plist"]) continue;
             NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:
-                             [NSString stringWithFormat:@"op_ext_%d.plist", extIndex++]];
+                             [NSString stringWithFormat:@"op_ext_%@_%d.plist", workID, extIndex++]];
+            [self.extensionPlists addObject:tmp];
             if (zip_extract(&zr, i, tmp.fileSystemRepresentation, err, sizeof(err)) != 0) continue;
             NSData *d = [NSData dataWithContentsOfFile:tmp];
             id parsed = d ? [NSPropertyListSerialization propertyListWithData:d
@@ -1356,7 +1400,7 @@ static int OPZipProgressCallback(void *ctx, uint64_t done, uint64_t total)
     [self progress:0.02f status:T(@"解开主程序…")];
 
     /* 2. extract the big binary to a temp file */
-    self.workBinary = [NSTemporaryDirectory() stringByAppendingPathComponent:@"op_binary.bin"];
+    self.workBinary = [NSTemporaryDirectory() stringByAppendingPathComponent:[workID stringByAppendingString:@".bin"]];
     [[NSFileManager defaultManager] removeItemAtPath:self.workBinary error:NULL];
     CFAbsoluteTime tExtract = CFAbsoluteTimeGetCurrent();
     OPDebugEng(@"主程序 entry=%@ csize=%.1f MB usize=%.1f MB method=%u",
@@ -1462,23 +1506,23 @@ static int OPZipProgressCallback(void *ctx, uint64_t done, uint64_t total)
     /* 4. output name */
     NSString *stem = [srcPath.lastPathComponent stringByDeletingPathExtension];
     NSString *dir = [srcPath stringByDeletingLastPathComponent];
-    NSString *suffix;
-    if (removeOreUI) {
-        suffix = injecting ? @"_No_oreui_all" : @"_No_oreui";
-    } else {
-        suffix = injecting ? @"_shader" : @"_repack";
+    NSString *suffix = OPProductSuffix(removeOreUI, injecting);
+    outPath = self.cliDestination;
+    if (!outPath) {
+        outPath = [dir stringByAppendingPathComponent:OPF(@"%@%@.ipa", stem, suffix)];
+        int n = 2;
+        while ([[NSFileManager defaultManager] fileExistsAtPath:outPath]) {
+            if (n < 2) {
+                zip_close(&zr);
+                return [self fail:T(@"无法创建输出文件") error:errorOut];
+            }
+            outPath = [dir stringByAppendingPathComponent:OPF(@"%@%@_%d.ipa", stem, suffix, n)];
+            n = n == INT_MAX ? 0 : n + 1;
+        }
     }
-    outPath = [dir stringByAppendingPathComponent:[stem stringByAppendingString:
-               [suffix stringByAppendingString:@".ipa"]]];
-    int n = 2;
-    while ([[NSFileManager defaultManager] fileExistsAtPath:outPath]) {
-        outPath = [dir stringByAppendingPathComponent:
-                   OPF(@"%@%@_%d.ipa", stem, suffix, n++)];
-    }
-    [[NSFileManager defaultManager] removeItemAtPath:outPath error:NULL];
-    /* 先写 .partial，校验通过后再改名；中途被杀掉也不会留下一个看起来正常的坏 IPA */
-    tmpOutPath = [outPath stringByAppendingString:@".partial"];
-    [[NSFileManager defaultManager] removeItemAtPath:tmpOutPath error:NULL];
+    // 独立临时名，避免清理同名旧文件；在目标目录内原子发布。
+    tmpOutPath = [outPath.stringByDeletingLastPathComponent stringByAppendingPathComponent:
+                  [NSUUID.UUID.UUIDString stringByAppendingString:@".partial"]];
 
     OPDebugEng(@"输出 → %@", outPath.lastPathComponent);
     if (zw_open(&zw, tmpOutPath.fileSystemRepresentation, err, sizeof(err)) != 0) {
@@ -1618,16 +1662,13 @@ static int OPZipProgressCallback(void *ctx, uint64_t done, uint64_t total)
 
     if ([self abortIfCancelledWithReader:NULL writer:NULL writerOpen:NO
                               tempOutput:tmpOutPath errorOut:errorOut]) return nil;
-    NSError *moveErr = nil;
-    if (![[NSFileManager defaultManager] moveItemAtPath:tmpOutPath toPath:outPath error:&moveErr]) {
+    if (renamex_np(tmpOutPath.fileSystemRepresentation, outPath.fileSystemRepresentation, RENAME_EXCL) != 0) {
+        int saved = errno;
         [[NSFileManager defaultManager] removeItemAtPath:tmpOutPath error:NULL];
-        return [self fail:OPF(@"无法保存输出文件：%@",
-                              moveErr.localizedDescription ?: T(@"未知错误")) error:errorOut];
+        return [self fail:OPF(@"无法保存输出文件：%@", [NSString stringWithUTF8String:strerror(saved)]) error:errorOut];
     }
 
-    [[NSFileManager defaultManager] removeItemAtPath:self.workBinary error:NULL];
-    [[NSFileManager defaultManager] removeItemAtPath:self.workPlist error:NULL];
-    self.workBinary = nil; self.workPlist = nil;
+    [self cleanupWorkFiles];
 
     NSDictionary *outAttrs = [[NSFileManager defaultManager] attributesOfItemAtPath:outPath error:NULL];
     unsigned long long outSize = [outAttrs[NSFileSize] unsignedLongLongValue];
@@ -1639,7 +1680,11 @@ static int OPZipProgressCallback(void *ctx, uint64_t done, uint64_t total)
                CFAbsoluteTimeGetCurrent() - tAll, OPFreeDiskBytes() / 1073741824.0);
 
     [self logLine:OPF(@"产物：%@", outPath.lastPathComponent)];
-    [self progress:1.0f status:T(@"完成")];
+    if (self.pendingShaderExport) {
+        [self progress:0.99f status:T(@"正在导出光影包…")];
+    } else {
+        [self progress:1.0f status:T(@"完成")];
+    }
     return outPath;
 }
 
@@ -5522,9 +5567,7 @@ didFinishDownloadingToURL:(NSURL *)location
             unsigned long long size = [fileSizes[path] unsignedLongLongValue];
             if (size == 0 && self.demoFiles.count) size = 734003200ULL + 12582912ULL * [self.files indexOfObject:path];
             NSString *lname = path.lastPathComponent;
-            BOOL isOut = [lname containsString:@"_No_oreui"] ||
-                         [lname containsString:@"_shader"] ||
-                         [lname containsString:@"_repack"];
+            BOOL isOut = OPProductKind(lname) != nil;
             NSString *sizeText = OPHumanSize(size);
             if (isOut) {
                 NSMutableAttributedString *sub = [[NSMutableAttributedString alloc]
@@ -6362,9 +6405,9 @@ didFinishDownloadingToURL:(NSURL *)location
     }
     NSMutableArray *todo = [NSMutableArray array];
     for (NSString *path in [self selectedPaths]) {
-        NSString *name = path.lastPathComponent;
-        if ([name containsString:@"_shader"] || [name containsString:@"_repack"]) continue;
-        if (mode != OPShaderModeIndex && [name containsString:@"_No_oreui"]) continue;
+        NSString *kind = OPProductKind(path.lastPathComponent);
+        if (kind && (mode != OPShaderModeIndex || [kind isEqualToString:OPProductSuffix(NO, YES)] ||
+                     [kind isEqualToString:OPProductSuffix(NO, NO)])) continue;
         [todo addObject:path];
     }
     if (todo.count == 0) {
@@ -6953,13 +6996,14 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
             OPEngine *eng = [[OPEngine alloc] init];
             eng.delegate = weakSelf;
             eng.compressionLevel = (int)compressionLevel;
+            eng.pendingShaderExport = packPath.length > 0;
             if (shaderMode) {
                 out = [eng patchIPA:src dylibs:dylibs bundleID:bundleID
                         removeOreUI:NO error:&err];
             } else {
                 out = [eng patchIPA:src dylibs:dylibs bundleID:bundleID error:&err];
             }
-            cancelled = eng.cancelled;
+            cancelled = eng.cancelled || (out && packPath.length && OPCancelRequested());
         }
 
         if (out && packPath.length && target && !cancelled) {
@@ -6968,22 +7012,27 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
                                             targetVersion:target.shortVersion
                                     targetMaterialVersion:target.materialVersion
                                   targetFormatIteration:target.materialFormatIteration
+                                              cancelled:OPCancelRequested
+                                           wasCancelled:&cancelled
                                                     error:&packError];
+            if (packOut) [weakSelf engineProgress:1.0f status:T(@"完成")];
         }
 
         dispatch_async(dispatch_get_main_queue(), ^{
             NSInteger finalMode = mode;
             self.busy = NO;
             [self stopProgressTracking];
+            NSString *status;
             if (cancelled) {
-                OPDebugUI(@"单文件处理已取消");
-                self.statusLabel.text = T(@"已取消");
-                [self appendLog:T(@"已取消")];
+                status = out ? T(@"已取消光影导出，已保留 IPA") : T(@"已取消");
+                [self appendLog:status];
+            } else if (out && packPath.length && !packOut) {
+                status = T(@"部分成功：已保留 IPA，光影包导出失败");
+                [self appendLog:status];
+                [self appendLog:OPF(@"✗ 光影包导出失败：%@", T(packError ?: @"未知错误"))];
             } else if (out) {
-                OPDebugUI(@"单文件完成 → %@", out.lastPathComponent);
-                self.statusLabel.text = packOut
-                    ? OPF(@"完成：%@ + 光影包", out.lastPathComponent)
-                    : OPF(@"完成：%@", out.lastPathComponent);
+                status = packOut ? OPF(@"完成：%@ + 光影包", out.lastPathComponent)
+                                 : OPF(@"完成：%@", out.lastPathComponent);
                 [self appendLog:T(@"处理完成 ✓")];
                 if (packOut) {
                     if (packOut.convertedMaterialCount > 0) {
@@ -6995,28 +7044,18 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
                     } else {
                         [self appendLog:OPF(@"光影包：%@（格式已匹配，原样导出）", packOut.path.lastPathComponent)];
                     }
-                } else if (packPath.length) {
-                    [self appendLog:OPF(@"✗ 光影包导出失败：%@", packError ?: T(@"未知错误"))];
                 }
                 OPDebugUI(@"单文件完成 mode=%ld shaderPack=%@", (long)finalMode,
                           packOut ? packOut.path : @"(none)");
             } else {
                 OPDebugErr(@"单文件失败：%@", err ?: @"未知错误");
-                self.statusLabel.text = T(@"失败");
+                status = T(@"失败");
                 [self appendLog:OPF(@"✗ %@", err ?: @"未知错误")];
                 [self presentError:err ?: @"未知错误"];
             }
             [self updateActionState];
             [self rescanQuiet];
-            if (cancelled) {
-                self.statusLabel.text = T(@"已取消");
-            } else if (out) {
-                self.statusLabel.text = packOut
-                    ? OPF(@"完成：%@ + 光影包", out.lastPathComponent)
-                    : OPF(@"完成：%@", out.lastPathComponent);
-            } else {
-                self.statusLabel.text = T(@"失败");
-            }
+            self.statusLabel.text = status;
             if (cancelled || out) [self announce:self.statusLabel.text];
         });
     });
@@ -9328,8 +9367,15 @@ static int runSelfTest(void)
 static int runCLI(const char *inPath, const char *outPath, int inject)
 {
     NSString *src = [NSString stringWithUTF8String:inPath];
+    NSString *dest = [NSString stringWithUTF8String:outPath];
+    struct stat entry;
+    if (!src.length || !dest.length || lstat(outPath, &entry) == 0 || errno != ENOENT) {
+        fprintf(stderr, "FAILED: invalid path or destination already exists\n");
+        return 1;
+    }
     OPCLIDelegate *del = [[OPCLIDelegate alloc] init];
     OPEngine *eng = [[OPEngine alloc] init];
+    eng.cliDestination = dest;
     eng.delegate = del;
     const char *levelEnv = getenv("OP_COMPRESSION_LEVEL");
     if (levelEnv && *levelEnv) eng.compressionLevel = atoi(levelEnv);
@@ -9354,16 +9400,6 @@ static int runCLI(const char *inPath, const char *outPath, int inject)
     if (!out) {
         fprintf(stderr, "FAILED: %s\n", (err ?: @"unknown").UTF8String);
         return 1;
-    }
-    if (strcmp(out.fileSystemRepresentation, outPath) != 0) {
-        NSError *moveErr = nil;
-        [[NSFileManager defaultManager] removeItemAtPath:[NSString stringWithUTF8String:outPath] error:NULL];
-        if (![[NSFileManager defaultManager] moveItemAtPath:out
-                                                     toPath:[NSString stringWithUTF8String:outPath]
-                                                      error:&moveErr]) {
-            fprintf(stderr, "MOVE FAILED: %s\n", (moveErr.localizedDescription ?: @"?").UTF8String);
-            return 1;
-        }
     }
     fprintf(stderr, "OK -> %s\n", outPath);
     return 0;
@@ -9446,12 +9482,15 @@ static int runShaderExport(const char *ipaPath, const char *packPath, const char
         fprintf(stderr, "FAILED pack: %s\n", (report.failureMessage ?: @"unknown").UTF8String);
         return 1;
     }
+    BOOL exportCancelled = NO;
     OPShaderExportResult *result = [OPShaderPackageValidator
         exportPack:[NSString stringWithUTF8String:packPath]
         toDirectory:[NSString stringWithUTF8String:outDir]
         targetVersion:target.shortVersion
         targetMaterialVersion:target.materialVersion
         targetFormatIteration:target.materialFormatIteration
+        cancelled:OPCancelRequested
+        wasCancelled:&exportCancelled
         error:&err];
     if (!result) {
         fprintf(stderr, "FAILED export: %s\n", (err ?: @"unknown").UTF8String);
