@@ -995,11 +995,12 @@ static NSString *OPValidateUpdateIPA(NSString *path, NSString *expectedVersion,
         return OPF(@"更新包版本不对：%@（需要 %@）", ver ?: @"?", want);
     }
     NSString *normalized = OPNormalizeSHA256(expectedSHA256);
-    if (normalized.length) {
-        NSString *actual = OPSHA256File(path);
-        if (actual.length == 0 || ![actual isEqualToString:normalized]) {
-            return T(@"更新包 SHA-256 校验失败（文件可能不完整或来源不正确）");
-        }
+    if (normalized.length == 0) {
+        return T(@"更新包 SHA-256 校验失败（文件可能不完整或来源不正确）");
+    }
+    NSString *actual = OPSHA256File(path);
+    if (actual.length == 0 || ![actual isEqualToString:normalized]) {
+        return T(@"更新包 SHA-256 校验失败（文件可能不完整或来源不正确）");
     }
     return nil;
 }
@@ -3181,6 +3182,7 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
 @property (nonatomic, strong) UIView *headerView;
 @property (nonatomic, strong) UIStackView *optionsStack;
 @property (nonatomic, strong) UIButton *cancelButton;
+@property (nonatomic, copy) void (^onCancel)(void);
 @end
 
 @implementation OPChoiceSheet
@@ -3336,7 +3338,10 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
 {
     if (_closed) return;
     _closed = YES;
-    [self dismissViewControllerAnimated:YES completion:nil];
+    void (^cb)(void) = self.onCancel;
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (cb) cb();
+    }];
 }
 @end
 
@@ -3597,6 +3602,8 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
 @property (nonatomic, strong) UILabel *modeHint;
 @property (nonatomic, strong) OPSettingRow *shaderPackRow;
 @property (nonatomic, copy) NSString *shaderPackPath;
+@property (nonatomic, copy) NSString *shaderPackSourcePath;
+@property (nonatomic, copy) NSString *pendingShaderPackImportPath;
 @property (nonatomic, assign) NSInteger pickerKind;   /* 0 = IPA, 1 = shader pack */
 @property (nonatomic, strong) NSArray<NSString *> *files;
 @property (nonatomic, strong) NSString *selectedPath;
@@ -3807,6 +3814,28 @@ static NSString *OPSHA256File(NSString *path)
     return hex;
 }
 
+/* 更新检查只信任 GitHub 的 HTTPS 发布地址；重定向也要经过同一套白名单。 */
+static BOOL OPIsTrustedUpdateURL(NSString *urlString)
+{
+    NSURL *url = [NSURL URLWithString:urlString ?: @""];
+    if (!url) return NO;
+    if (![url.scheme.lowercaseString isEqualToString:@"https"]) return NO;
+    if (url.host.length == 0) return NO;
+    if (url.user.length > 0 || url.password.length > 0) return NO;
+    if (url.port && url.port.integerValue != 443) return NO;
+    NSString *host = url.host.lowercaseString;
+    if ([host isEqualToString:@"github.com"] || [host isEqualToString:@"www.github.com"]) {
+        NSString *path = url.path.lowercaseString;
+        return [path hasPrefix:@"/xiaobumoxie/oreui-patcher-ios/releases/download/"];
+    }
+    if ([host isEqualToString:@"objects.githubusercontent.com"] ||
+        [host isEqualToString:@"release-assets.githubusercontent.com"] ||
+        [host isEqualToString:@"github-releases.githubusercontent.com"]) {
+        return YES;
+    }
+    return NO;
+}
+
 /* Parse the GitHub /releases/latest payload defensively. A malformed or
    rate-limited response must never crash an update check on app launch. */
 static BOOL OPParseLatestRelease(NSDictionary *json,
@@ -3838,11 +3867,9 @@ static BOOL OPParseLatestRelease(NSDictionary *json,
             NSString *name = nameObject;
             if (![name.lowercaseString hasSuffix:@".ipa"]) continue;
             NSString *url = urlObject;
-            NSURL *parsed = [NSURL URLWithString:url];
-            NSString *scheme = parsed.scheme.lowercaseString;
-            if (!parsed || parsed.host.length == 0 ||
-                (![scheme isEqualToString:@"https"] && ![scheme isEqualToString:@"http"])) continue;
+            if (!OPIsTrustedUpdateURL(url)) continue;
             NSString *candidateDigest = OPNormalizeSHA256(asset[@"digest"]);
+            if (candidateDigest.length == 0) continue;
             if (firstName.length == 0) { firstName = url; firstDigest = candidateDigest; }
             if (shown.length && [name rangeOfString:shown options:NSCaseInsensitiveSearch].location != NSNotFound) {
                 download = url;
@@ -4336,7 +4363,7 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
 - (void)startDownload
 {
     NSURL *url = [NSURL URLWithString:self.urlString ?: @""];
-    if (!url || url.scheme.length == 0) {
+    if (!url || !OPIsTrustedUpdateURL(self.urlString ?: @"")) {
         NSError *e = [NSError errorWithDomain:@"OreUIUpdate" code:1
                                      userInfo:@{NSLocalizedDescriptionKey: T(@"下载地址无效")}];
         [self finishWithPath:nil error:e];
@@ -4350,6 +4377,23 @@ static NSString *OPPlainReleaseNotes(NSString *markdown)
     _session = [NSURLSession sessionWithConfiguration:cfg delegate:self delegateQueue:[NSOperationQueue mainQueue]];
     _task = [_session downloadTaskWithURL:url];
     [_task resume];
+}
+
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+        newRequest:(NSURLRequest *)request
+ completionHandler:(void (^)(NSURLRequest * _Nullable))completionHandler
+{
+    if (OPIsTrustedUpdateURL(request.URL.absoluteString)) {
+        completionHandler(request);
+        return;
+    }
+    if (!_saveError) {
+        _saveError = [NSError errorWithDomain:@"OreUIUpdate" code:5
+                                     userInfo:@{NSLocalizedDescriptionKey: T(@"下载地址无效")}];
+    }
+    completionHandler(nil);
 }
 
 - (void)URLSession:(NSURLSession *)session
@@ -4497,6 +4541,19 @@ didFinishDownloadingToURL:(NSURL *)location
     self.view.backgroundColor = OPGroupedBG();
     self.logText = [NSMutableString string];
     self.customBundleID = [[NSUserDefaults standardUserDefaults] stringForKey:@"OPBundleID"];
+    NSString *savedPack = [[NSUserDefaults standardUserDefaults] stringForKey:@"OPShaderPackPath"];
+    BOOL savedPackExists = savedPack.length &&
+        [[NSFileManager defaultManager] fileExistsAtPath:savedPack];
+    if (savedPackExists) {
+        self.shaderPackPath = savedPack;
+        NSString *savedSource = [[NSUserDefaults standardUserDefaults] stringForKey:@"OPShaderPackSourcePath"];
+        if (savedSource.length && [[NSFileManager defaultManager] fileExistsAtPath:savedSource]) {
+            self.shaderPackSourcePath = savedSource;
+        }
+    } else if (savedPack.length) {
+        [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"OPShaderPackPath"];
+        [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"OPShaderPackSourcePath"];
+    }
     self.rows = [NSMutableArray array];
     self.selection = [NSMutableSet set];
 
@@ -6300,7 +6357,7 @@ didFinishDownloadingToURL:(NSURL *)location
     if (self.busy) return;
     NSInteger mode = self.modeControl.selectedSegmentIndex;
     if (mode != 0 && self.shaderPackPath.length > 0) {
-        [self presentError:T(@"P0 批量处理暂不支持光影包，请逐个 IPA 处理") title:T(@"无法处理")];
+        [self presentError:T(@"批量处理暂不支持光影包，请逐个 IPA 处理") title:T(@"无法处理")];
         return;
     }
     NSMutableArray *todo = [NSMutableArray array];
@@ -6487,7 +6544,9 @@ didFinishDownloadingToURL:(NSURL *)location
     if (self.busy) return;
     NSInteger mode = self.modeControl.selectedSegmentIndex;
     if (mode == 0) return;
-    if (self.shaderPackPath.length == 0) {
+    NSArray<NSString *> *storedPacks = [self shaderPackFilesInDocuments];
+    BOOL hasCurrent = self.shaderPackPath.length > 0;
+    if (!hasCurrent && storedPacks.count == 0) {
         self.pickerKind = 1;
         [self presentImportPicker];
         return;
@@ -6495,17 +6554,33 @@ didFinishDownloadingToURL:(NSURL *)location
 
     __weak typeof(self) weakSelf = self;
     UIAlertController *a = [UIAlertController alertControllerWithTitle:T(@"光影包")
-                                                               message:self.shaderPackPath.lastPathComponent
+                                                               message:hasCurrent
+                                                                    ? self.shaderPackPath.lastPathComponent : nil
                                                         preferredStyle:UIAlertControllerStyleActionSheet];
-    [a addAction:[UIAlertAction actionWithTitle:T(@"更换光影包") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+    [a addAction:[UIAlertAction actionWithTitle:(hasCurrent ? T(@"更换光影包") : T(@"选择光影包"))
+                                          style:UIAlertActionStyleDefault
+                                        handler:^(UIAlertAction *action) {
         weakSelf.pickerKind = 1;
         [weakSelf presentImportPicker];
     }]];
-    [a addAction:[UIAlertAction actionWithTitle:T(@"移除光影包") style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
-        weakSelf.shaderPackPath = nil;
-        [weakSelf updateShaderPackRow];
-        [weakSelf appendLog:T(@"已移除光影包选择")];
-    }]];
+    if (hasCurrent) {
+        [a addAction:[UIAlertAction actionWithTitle:T(@"移除光影包") style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction *action) {
+            NSMutableSet<NSString *> *paths = [NSMutableSet set];
+            if (weakSelf.shaderPackPath.length) [paths addObject:weakSelf.shaderPackPath];
+            if (weakSelf.shaderPackSourcePath.length) [paths addObject:weakSelf.shaderPackSourcePath];
+            [weakSelf confirmDeleteShaderPackFiles:paths.allObjects title:T(@"移除光影包")];
+        }]];
+    }
+    NSMutableSet<NSString *> *all = [NSMutableSet setWithArray:storedPacks];
+    if (self.shaderPackPath.length) [all addObject:self.shaderPackPath];
+    if (self.shaderPackSourcePath.length) [all addObject:self.shaderPackSourcePath];
+    if (all.count > 0) {
+        [a addAction:[UIAlertAction actionWithTitle:T(@"清理全部光影包") style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction *action) {
+            [weakSelf confirmDeleteShaderPackFiles:all.allObjects title:T(@"清理全部光影包")];
+        }]];
+    }
     [a addAction:[UIAlertAction actionWithTitle:T(@"取消") style:UIAlertActionStyleCancel handler:nil]];
     if (a.popoverPresentationController) {
         a.popoverPresentationController.sourceView = self.shaderPackRow;
@@ -6604,14 +6679,191 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
         return;
     }
     self.pickerKind = 0;
-    self.shaderPackPath = dest;
-    [self updateShaderPackRow];
-    [self appendLog:OPF(@"已选择光影包：%@", dest.lastPathComponent)];
+    NSString *nestedError = nil;
+    NSArray<NSDictionary<NSString *, id> *> *nested =
+        [OPShaderPackageValidator nestedPacksInWrapper:dest error:&nestedError];
+    if (nested.count > 0) {
+        self.pendingShaderPackImportPath = dest;
+        [self promptForNestedShaderPacks:nested fromArchive:dest];
+    } else {
+        [self useShaderPackPath:dest source:nil];
+    }
 }
 
 - (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller
 {
     self.pickerKind = 0;
+}
+
+- (NSArray<NSString *> *)shaderPackFilesInDocuments
+{
+    NSString *docs = OPDocumentsPath();
+    NSArray<NSString *> *names =
+        [[NSFileManager defaultManager] contentsOfDirectoryAtPath:docs error:NULL] ?: @[];
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    for (NSString *name in names) {
+        if ([name.lowercaseString hasSuffix:@".mcpack"]) {
+            [out addObject:[docs stringByAppendingPathComponent:name]];
+        }
+    }
+    return out;
+}
+
+- (NSUInteger)deleteShaderPackFiles:(NSArray<NSString *> *)paths
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSUInteger removed = 0;
+    for (NSString *path in paths) {
+        if (path.length == 0 || ![fm fileExistsAtPath:path]) continue;
+        if ([fm removeItemAtPath:path error:NULL]) removed++;
+    }
+    return removed;
+}
+
+- (void)clearShaderPackSelection
+{
+    self.shaderPackPath = nil;
+    self.shaderPackSourcePath = nil;
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    [d removeObjectForKey:@"OPShaderPackPath"];
+    [d removeObjectForKey:@"OPShaderPackSourcePath"];
+    [self updateShaderPackRow];
+}
+
+- (void)confirmDeleteShaderPackFiles:(NSArray<NSString *> *)paths title:(NSString *)title
+{
+    if (paths.count == 0) return;
+    NSString *msg = OPF(@"会删除 App 数据目录中保存的 %lu 个光影包文件，且不可恢复。",
+                        (unsigned long)paths.count);
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:title
+                                                              message:msg
+                                                       preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:T(@"取消") style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [a addAction:[UIAlertAction actionWithTitle:T(@"删除") style:UIAlertActionStyleDestructive
+                                      handler:^(UIAlertAction *action) {
+        NSUInteger removed = [weakSelf deleteShaderPackFiles:paths];
+        [weakSelf appendLog:OPF(@"已删除 %lu 个文件", (unsigned long)removed)];
+        [weakSelf clearShaderPackSelection];
+    }]];
+    [self presentViewController:a animated:YES completion:nil];
+}
+
+- (void)cancelPendingShaderPackImport
+{
+    NSString *path = self.pendingShaderPackImportPath;
+    self.pendingShaderPackImportPath = nil;
+    if (path.length) [self deleteShaderPackFiles:@[path]];
+}
+
+- (void)useShaderPackPath:(NSString *)path source:(NSString *)source
+{
+    NSMutableSet<NSString *> *old = [NSMutableSet set];
+    if (self.shaderPackPath.length) [old addObject:self.shaderPackPath];
+    if (self.shaderPackSourcePath.length) [old addObject:self.shaderPackSourcePath];
+    if (path.length) [old removeObject:path];
+    if (source.length) [old removeObject:source];
+    if (old.count) [self deleteShaderPackFiles:old.allObjects];
+    self.pendingShaderPackImportPath = nil;
+    self.shaderPackPath = path;
+    self.shaderPackSourcePath = source;
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    [d setObject:(path ?: @"") forKey:@"OPShaderPackPath"];
+    if (source.length) [d setObject:source forKey:@"OPShaderPackSourcePath"];
+    else [d removeObjectForKey:@"OPShaderPackSourcePath"];
+    [self updateShaderPackRow];
+    [self appendLog:OPF(@"已选择光影包：%@", path.lastPathComponent)];
+}
+
+- (NSString *)nestedShaderPackDestinationForOuter:(NSString *)outer entryName:(NSString *)entry
+{
+    NSString *outerStem = outer.lastPathComponent.stringByDeletingPathExtension;
+    NSString *innerStem = entry.lastPathComponent.stringByDeletingPathExtension;
+    NSString *base = [NSString stringWithFormat:@"%@ - %@", outerStem, innerStem];
+    NSMutableCharacterSet *bad = [[NSCharacterSet characterSetWithCharactersInString:@"/\\:?%*|\"<>"] mutableCopy];
+    [bad formUnionWithCharacterSet:[NSCharacterSet controlCharacterSet]];
+    base = [[base componentsSeparatedByCharactersInSet:bad] componentsJoinedByString:@"_"];
+    if (base.length > 120) base = [base substringToIndex:120];
+    if (base.length == 0) base = @"shader";
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *docs = OPDocumentsPath();
+    NSString *name = [base stringByAppendingString:@".mcpack"];
+    NSString *dest = [docs stringByAppendingPathComponent:name];
+    int n = 2;
+    while ([fm fileExistsAtPath:dest]) {
+        dest = [docs stringByAppendingPathComponent:
+                [NSString stringWithFormat:@"%@_%d.mcpack", base, n++]];
+    }
+    return dest;
+}
+
+- (void)selectNestedShaderPackEntry:(NSString *)entry fromArchive:(NSString *)outer
+{
+    NSString *dest = [self nestedShaderPackDestinationForOuter:outer entryName:entry];
+    NSString *err = nil;
+    NSString *out = [OPShaderPackageValidator extractNestedPack:outer entry:entry
+                                                         toPath:dest error:&err];
+    if (!out) {
+        self.pendingShaderPackImportPath = nil;
+        [self presentError:err ?: T(@"未知错误") title:T(@"导入失败")];
+        return;
+    }
+    [self useShaderPackPath:out source:outer];
+}
+
+- (void)promptForNestedShaderPacks:(NSArray<NSDictionary<NSString *, id> *> *)all
+                       fromArchive:(NSString *)outer
+{
+    NSMutableArray<NSDictionary<NSString *, id> *> *ios = [NSMutableArray array];
+    for (NSDictionary<NSString *, id> *candidate in all) {
+        NSString *name = candidate[@"name"];
+        if ([name localizedCaseInsensitiveContainsString:@"ios"] ||
+            [name localizedCaseInsensitiveContainsString:@"hynis"]) {
+            [ios addObject:candidate];
+        }
+    }
+    NSArray<NSDictionary<NSString *, id> *> *choices = ios.count ? ios : all;
+    if (choices.count == 0) return;
+    if (choices.count == 1) {
+        [self selectNestedShaderPackEntry:choices[0][@"name"] fromArchive:outer];
+        return;
+    }
+    NSString *message = T(@"这个文件包含多个光影包，请选择要使用的版本。");
+    __weak typeof(self) weakSelf = self;
+    if (!OPUseNewDialogs()) {
+        UIAlertController *a = [UIAlertController alertControllerWithTitle:T(@"光影包")
+                                                                  message:message
+                                                           preferredStyle:UIAlertControllerStyleAlert];
+        for (NSDictionary<NSString *, id> *candidate in choices) {
+            NSString *entry = candidate[@"name"];
+            [a addAction:[UIAlertAction actionWithTitle:entry style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *action) {
+                [weakSelf selectNestedShaderPackEntry:entry fromArchive:outer];
+            }]];
+        }
+        [a addAction:[UIAlertAction actionWithTitle:T(@"取消") style:UIAlertActionStyleCancel
+                                        handler:^(UIAlertAction *action) {
+            [weakSelf cancelPendingShaderPackImport];
+        }]];
+        [self presentViewController:a animated:YES completion:nil];
+        return;
+    }
+    OPChoiceSheet *sheet = [[OPChoiceSheet alloc] init];
+    sheet.sheetTitle = T(@"光影包");
+    sheet.sheetMessage = message;
+    NSMutableArray<OPChoiceItem *> *items = [NSMutableArray array];
+    for (NSDictionary<NSString *, id> *candidate in choices) {
+        NSString *entry = candidate[@"name"];
+        OPChoiceItem *item = [[OPChoiceItem alloc] init];
+        item.title = entry;
+        item.action = ^{ [weakSelf selectNestedShaderPackEntry:entry fromArchive:outer]; };
+        [items addObject:item];
+    }
+    sheet.items = items;
+    sheet.onCancel = ^{ [weakSelf cancelPendingShaderPackImport]; };
+    sheet.modalPresentationStyle = UIModalPresentationFormSheet;
+    if (@available(iOS 13.0, *)) sheet.modalInPresentation = YES;
+    [self presentViewController:sheet animated:YES completion:nil];
 }
 
 - (void)startTapped
@@ -7344,7 +7596,7 @@ static NSArray<NSDictionary<NSString *, id> *> *OPShaderDetectSections(
     if (download.length == 0) {
         /* No IPA asset: "Update" falls back to the release page, so do not
            promise an in-app download or a TrollStore hand-off. */
-        sheet.installHint = nil;
+        sheet.installHint = T(@"没有可自动下载的更新包，或更新包未通过安全校验；请前往发布页手动下载。");
     } else if (OPInstalledThroughTrollStore()) {
         sheet.installHint = [@[T(@"检测到巨魔：下载完成后会自动调用巨魔安装。"),
                                T(@"如果打开了「放大器」，请在巨魔设置里开启 URL Scheme。")]
@@ -7377,6 +7629,18 @@ static NSArray<NSDictionary<NSString *, id> *> *OPShaderDetectSections(
 - (void)startUpdateDownload:(NSString *)urlString version:(NSString *)version digest:(NSString *)digest
 {
     if (urlString.length == 0 || self.busy) return;
+    if (!OPIsTrustedUpdateURL(urlString)) {
+        NSString *msg = T(@"下载地址无效");
+        [self appendLog:OPF(@"✗ %@", msg)];
+        [self presentError:msg title:T(@"下载失败")];
+        return;
+    }
+    if (OPNormalizeSHA256(digest).length == 0) {
+        NSString *msg = T(@"更新包 SHA-256 校验失败（文件可能不完整或来源不正确）");
+        [self appendLog:OPF(@"✗ %@", msg)];
+        [self presentError:msg title:T(@"更新包校验失败")];
+        return;
+    }
     NSString *name = [urlString lastPathComponent];
     if (name.length == 0 || ![name.lowercaseString hasSuffix:@".ipa"]) {
         name = [NSString stringWithFormat:@"OreUI-Patcher-%@.ipa", OPSafeFilenameComponent(version)];
@@ -7566,7 +7830,7 @@ static NSArray<NSDictionary<NSString *, id> *> *OPShaderDetectSections(
                   action:@selector(openCreditsLink:)],
         [self creditsRow:@"樱花祭喵的 B 站空间" url:@"https://space.bilibili.com/648037057"
                   action:@selector(openCreditsLink:)],
-        [self creditsRow:@"xiaoli 的 QQ 空间" url:@"https://3946972582.qzone.qq.com/"
+        [self creditsRow:@"xiaoli 的 B 站空间" url:@"https://b23.tv/tUm3CPv"
                   action:@selector(openCreditsLink:)],
         [self creditsRow:@"银果集团的 B 站空间" url:@"https://b23.tv/uLw0ctk"
                   action:@selector(openCreditsLink:)],
@@ -8271,41 +8535,149 @@ static int runTrollStoreCheck(void)
 
 static int runUpdateParseTest(void)
 {
+    int failures = 0;
+    NSString *digestHex = [@"a" stringByPaddingToLength:64 withString:@"a" startingAtIndex:0];
+    NSString *digestField = [@"sha256:" stringByAppendingString:digestHex];
+    NSString *trustedURL = @"https://github.com/Xiaobumoxie/oreui-patcher-ios/releases/download/v9.9.9/OreUI-Patcher-9.9.9.ipa";
+    NSString *httpURL = @"http://github.com/Xiaobumoxie/oreui-patcher-ios/releases/download/v9.9.9/OreUI-Patcher-9.9.9.ipa";
+    NSString *untrustedURL = @"https://example.com/OreUI-Patcher-9.9.9.ipa";
+    NSString *wrongRepoURL = @"https://github.com/SomeoneElse/oreui-patcher-ios/releases/download/v9.9.9/OreUI-Patcher-9.9.9.ipa";
+    NSString *objectsURL = @"https://objects.githubusercontent.com/github-production-release-asset-123/OreUI-Patcher-9.9.9.ipa";
+
+    NSDictionary *(^asset)(NSString *, NSString *, NSString *) =
+        ^NSDictionary *(NSString *name, NSString *url, NSString *digest) {
+            if (digest) return @{@"name": name, @"browser_download_url": url, @"digest": digest};
+            return @{@"name": name, @"browser_download_url": url};
+        };
+
     NSArray *cases = @[
-        @{@"tag_name": @"v1.9.5",
-          @"body": @"notes",
-          @"assets": @[@{@"name": @"OreUI-Patcher-1.9.5.ipa",
-                         @"browser_download_url": @"https://example.com/OreUI-Patcher-1.9.5.ipa"}]},
-        @{@"tag_name": @123, @"assets": @"not-an-array"},
-        @{},
-        @{@"tag_name": @"v1.9.5",
-          @"assets": @[@"bad",
-                       @{@"name": @"readme.txt", @"browser_download_url": @"https://example.com/readme.txt"},
-                       @{@"name": @"OreUI-Patcher-1.9.5.ipa",
-                         @"browser_download_url": @"https://example.com/OreUI-Patcher-1.9.5.ipa"}]},
-        @{@"tag_name": @"v1.9.5",
-          @"assets": @[@{@"name": @"OreUI-Patcher-1.9.5.ipa",
-                         @"browser_download_url": @"javascript:alert(1)"}]},
-        @{@"tag_name": @"v1.9.5",
-          @"assets": @[@{@"name": @"OreUI-Patcher-1.9.5.ipa",
-                         @"browser_download_url": @"https://example.com/OreUI-Patcher-1.9.5.ipa",
-                         @"digest": @"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]},
-        @{@"tag_name": @"v1.9.5",
-          @"assets": @[@{@"name": @"OreUI-Patcher-1.9.5.ipa",
-                         @"browser_download_url": @"https://example.com/OreUI-Patcher-1.9.5.ipa",
-                         @"digest": @"sha256:not-hex"}]}
+        @{@"name": @"trusted https + digest", @"ok": @YES, @"url": trustedURL, @"digest": digestHex,
+          @"json": @{@"tag_name": @"v9.9.9",
+                     @"assets": @[asset(@"OreUI-Patcher-9.9.9.ipa", trustedURL, digestField)]}},
+        @{@"name": @"http URL rejected", @"ok": @YES, @"url": [NSNull null], @"digest": [NSNull null],
+          @"json": @{@"tag_name": @"v9.9.9",
+                     @"assets": @[asset(@"OreUI-Patcher-9.9.9.ipa", httpURL, digestField)]}},
+        @{@"name": @"untrusted host rejected", @"ok": @YES, @"url": [NSNull null], @"digest": [NSNull null],
+          @"json": @{@"tag_name": @"v9.9.9",
+                     @"assets": @[asset(@"OreUI-Patcher-9.9.9.ipa", untrustedURL, digestField)]}},
+        @{@"name": @"wrong repo path rejected", @"ok": @YES, @"url": [NSNull null], @"digest": [NSNull null],
+          @"json": @{@"tag_name": @"v9.9.9",
+                     @"assets": @[asset(@"OreUI-Patcher-9.9.9.ipa", wrongRepoURL, digestField)]}},
+        @{@"name": @"missing digest rejected", @"ok": @YES, @"url": [NSNull null], @"digest": [NSNull null],
+          @"json": @{@"tag_name": @"v9.9.9",
+                     @"assets": @[asset(@"OreUI-Patcher-9.9.9.ipa", trustedURL, nil)]}},
+        @{@"name": @"malformed digest rejected", @"ok": @YES, @"url": [NSNull null], @"digest": [NSNull null],
+          @"json": @{@"tag_name": @"v9.9.9",
+                     @"assets": @[asset(@"OreUI-Patcher-9.9.9.ipa", trustedURL, @"sha256:not-hex")]}},
+        @{@"name": @"direct asset host accepted", @"ok": @YES, @"url": objectsURL, @"digest": digestHex,
+          @"json": @{@"tag_name": @"v9.9.9",
+                     @"assets": @[asset(@"OreUI-Patcher-9.9.9.ipa", objectsURL, digestField)]}},
+        @{@"name": @"valid asset fallback", @"ok": @YES, @"url": trustedURL, @"digest": digestHex,
+          @"json": @{@"tag_name": @"v9.9.9",
+                     @"assets": @[asset(@"OreUI-Patcher-custom.ipa", trustedURL, digestField)]}},
+        @{@"name": @"javascript URL rejected", @"ok": @YES, @"url": [NSNull null], @"digest": [NSNull null],
+          @"json": @{@"tag_name": @"v9.9.9",
+                     @"assets": @[asset(@"OreUI-Patcher-9.9.9.ipa", @"javascript:alert(1)", digestField)]}},
+        @{@"name": @"invalid tag rejected", @"ok": @NO, @"url": [NSNull null], @"digest": [NSNull null],
+          @"json": @{@"tag_name": @123, @"assets": @"not-an-array"}}
     ];
-    for (NSUInteger i = 0; i < cases.count; i++) {
+    for (NSDictionary *test in cases) {
         NSString *tag = nil;
         NSString *body = nil;
         NSString *download = nil;
         NSString *digest = nil;
-        BOOL ok = OPParseLatestRelease(cases[i], &tag, &body, &download, &digest);
-        printf("case %lu ok=%d tag=%s download=%s digest=%s\n", (unsigned long)i, ok ? 1 : 0,
-               (tag ?: @"(nil)").UTF8String, (download ?: @"(none)").UTF8String,
-               (digest ?: @"(none)").UTF8String);
+        BOOL ok = OPParseLatestRelease(test[@"json"], &tag, &body, &download, &digest);
+        id expectedURL = test[@"url"];
+        id expectedDigest = test[@"digest"];
+        BOOL urlOK = [expectedURL isKindOfClass:[NSString class]]
+            ? [download isEqualToString:(NSString *)expectedURL] : download == nil;
+        BOOL digestOK = [expectedDigest isKindOfClass:[NSString class]]
+            ? [digest isEqualToString:(NSString *)expectedDigest] : digest == nil;
+        BOOL pass = (ok == [test[@"ok"] boolValue]) && urlOK && digestOK;
+        printf("parse %-32s %s\n", [test[@"name"] UTF8String], pass ? "OK" : "FAIL");
+        if (!pass) {
+            printf("  got ok=%d download=%s digest=%s\n", ok ? 1 : 0,
+                   (download ?: @"(none)").UTF8String, (digest ?: @"(none)").UTF8String);
+            failures++;
+        }
     }
-    return 0;
+
+    NSArray *trustedURLs = @[trustedURL,
+                             @"https://objects.githubusercontent.com/github-production-release-asset-1/x.ipa",
+                             @"https://release-assets.githubusercontent.com/x.ipa"];
+    for (NSString *u in trustedURLs) {
+        BOOL pass = OPIsTrustedUpdateURL(u);
+        printf("url trusted   %-55s %s\n", u.UTF8String, pass ? "OK" : "FAIL");
+        if (!pass) failures++;
+    }
+    NSArray *untrustedURLs = @[httpURL, untrustedURL, wrongRepoURL,
+                               @"https://github.com@evil.example/x.ipa",
+                               @"https://raw.githubusercontent.com/Xiaobumoxie/oreui-patcher-ios/main/x.ipa"];
+    for (NSString *u in untrustedURLs) {
+        BOOL pass = !OPIsTrustedUpdateURL(u);
+        printf("url untrusted %-55s %s\n", u.UTF8String, pass ? "OK" : "FAIL");
+        if (!pass) failures++;
+    }
+
+    NSString *infoPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"op_update_security_info.plist"];
+    NSString *ipaPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"op_update_security.ipa"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm removeItemAtPath:infoPath error:NULL];
+    [fm removeItemAtPath:ipaPath error:NULL];
+    NSString *plist = @"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                      @"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+                      @"<plist version=\"1.0\"><dict>\n"
+                      @"<key>CFBundleShortVersionString</key><string>9.9.9</string>\n"
+                      @"<key>CFBundleIdentifier</key><string>com.example.updatesecuritytest</string>\n"
+                      @"</dict></plist>\n";
+    NSError *writeError = nil;
+    BOOL setupOK = [plist writeToFile:infoPath atomically:YES encoding:NSUTF8StringEncoding error:&writeError];
+    if (setupOK) {
+        zip_writer zw;
+        memset(&zw, 0, sizeof(zw));
+        char zerr[512] = {0};
+        setupOK = zw_open(&zw, ipaPath.fileSystemRepresentation, zerr, sizeof(zerr)) == 0;
+        if (setupOK) {
+            setupOK = zw_add_file(&zw, "Payload/Test.app/Info.plist",
+                                  infoPath.fileSystemRepresentation, 0644,
+                                  zerr, sizeof(zerr)) == 0;
+        }
+        if (setupOK) {
+            setupOK = zw_finish(&zw, zerr, sizeof(zerr)) == 0;
+            if (!setupOK) zw_abort(&zw);
+        } else {
+            zw_abort(&zw);
+        }
+    }
+    if (!setupOK) {
+        printf("validate setup %-32s FAIL\n", "test IPA");
+        failures++;
+    } else {
+        NSString *actual = OPSHA256File(ipaPath);
+        NSString *missing = OPValidateUpdateIPA(ipaPath, @"v9.9.9", nil);
+        NSString *malformed = OPValidateUpdateIPA(ipaPath, @"v9.9.9", @"sha256:not-hex");
+        NSString *wrong = OPValidateUpdateIPA(ipaPath, @"v9.9.9",
+                                              [@"0" stringByPaddingToLength:64 withString:@"0" startingAtIndex:0]);
+        NSString *correct = actual.length
+            ? OPValidateUpdateIPA(ipaPath, @"v9.9.9", actual)
+            : @"test hash unavailable";
+        BOOL missingOK = missing.length > 0;
+        BOOL malformedOK = malformed.length > 0;
+        BOOL wrongOK = wrong.length > 0;
+        BOOL correctOK = actual.length > 0 && correct == nil;
+        printf("validate missing digest            %s\n", missingOK ? "OK" : "FAIL");
+        printf("validate malformed digest          %s\n", malformedOK ? "OK" : "FAIL");
+        printf("validate wrong hash                %s\n", wrongOK ? "OK" : "FAIL");
+        printf("validate exact digest              %s\n", correctOK ? "OK" : "FAIL");
+        if (!missingOK) failures++;
+        if (!malformedOK) failures++;
+        if (!wrongOK) failures++;
+        if (!correctOK) failures++;
+    }
+    [fm removeItemAtPath:infoPath error:NULL];
+    [fm removeItemAtPath:ipaPath error:NULL];
+    printf("UPDATEPARSETEST %s\n", failures ? "FAILED" : "OK");
+    return failures ? 1 : 0;
 }
 
 static int runSettingsMigrationTest(void)
@@ -8747,7 +9119,9 @@ static int runSnapshot(int argc, char *argv[])
         NSString *u = [NSString stringWithUTF8String:getenv("OP_DOWNLOAD_URL")];
         NSString *v = getenv("OP_DOWNLOAD_VERSION")
             ? [NSString stringWithUTF8String:getenv("OP_DOWNLOAD_VERSION")] : @"";
-        [vc startUpdateDownload:u version:v digest:nil];
+        NSString *sha = getenv("OP_DOWNLOAD_SHA256")
+            ? [NSString stringWithUTF8String:getenv("OP_DOWNLOAD_SHA256")] : nil;
+        [vc startUpdateDownload:u version:v digest:sha];
         [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:3.0]];
     }
     if (getenv("OP_PRESENT_SHEET")) {
@@ -9088,6 +9462,43 @@ static int runShaderExport(const char *ipaPath, const char *packPath, const char
     return 0;
 }
 
+static int runShaderWrapperTest(const char *archivePath, const char *outDir, int index)
+{
+    NSString *err = nil;
+    NSArray<NSDictionary<NSString *, id> *> *all =
+        [OPShaderPackageValidator nestedPacksInWrapper:[NSString stringWithUTF8String:archivePath]
+                                                error:&err];
+    if (all.count == 0) {
+        fprintf(stderr, "no nested packs: %s\n", (err ?: @"(none)").UTF8String);
+        return 1;
+    }
+    NSMutableArray<NSDictionary<NSString *, id> *> *ios = [NSMutableArray array];
+    for (NSDictionary<NSString *, id> *candidate in all) {
+        NSString *name = candidate[@"name"];
+        printf("candidate: %s\n", name.UTF8String);
+        if ([name localizedCaseInsensitiveContainsString:@"ios"] ||
+            [name localizedCaseInsensitiveContainsString:@"hynis"]) {
+            [ios addObject:candidate];
+        }
+    }
+    NSArray<NSDictionary<NSString *, id> *> *choices = ios.count ? ios : all;
+    if (index < 0 || (NSUInteger)index >= choices.count) {
+        fprintf(stderr, "bad index %d (choices=%lu)\n", index, (unsigned long)choices.count);
+        return 1;
+    }
+    NSString *entry = choices[(NSUInteger)index][@"name"];
+    NSString *dest = [[NSString stringWithUTF8String:outDir]
+        stringByAppendingPathComponent:[NSString stringWithFormat:@"wrapper_inner_%d.mcpack", index]];
+    NSString *out = [OPShaderPackageValidator extractNestedPack:[NSString stringWithUTF8String:archivePath]
+                                                          entry:entry toPath:dest error:&err];
+    if (!out) {
+        fprintf(stderr, "extract failed: %s\n", (err ?: @"unknown").UTF8String);
+        return 1;
+    }
+    printf("extracted=%s\nentry=%s\n", out.UTF8String, entry.UTF8String);
+    return 0;
+}
+
 int main(int argc, char *argv[])
 {
     @autoreleasepool {
@@ -9128,6 +9539,9 @@ int main(int argc, char *argv[])
         }
         if (argc >= 5 && strcmp(argv[1], "shaderexport") == 0) {
             return runShaderExport(argv[2], argv[3], argv[4]);
+        }
+        if (argc >= 4 && strcmp(argv[1], "shaderwrappertest") == 0) {
+            return runShaderWrapperTest(argv[2], argv[3], argc >= 5 ? atoi(argv[4]) : 0);
         }
         if (argc >= 2 && strcmp(argv[1], "trollstorecheck") == 0) {
             return runTrollStoreCheck();

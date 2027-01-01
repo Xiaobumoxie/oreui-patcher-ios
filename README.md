@@ -30,7 +30,7 @@
 | 定位函数 | 移植 `main.py` 的两套策略：`named-registration`（`getTechStackForScreen` 交叉引用）与 `LC_FUNCTION_STARTS-structural`（指令形状打分） |
 | 打补丁 | 写 `00 00 80 52 C0 03 5F D6`（`mov w0,#0; ret`） |
 | 注入（可选） | `core/inject.c`：在 load commands 后面追加 3 条 `LC_LOAD_DYLIB`，并把 `HyniSign / libhynisloader / HyniSwizzleFPS` 以 0755 写进 `.app` |
-| 光影加载（可选） | 选择 `.mcpack` / `.zip`；读取目标 IPA 的 RenderDragon material 版本，校验 manifest/renderer/Metal；旧版 material 自动转换到目标格式；HynisLoader 仍按旧路径注入 `.app` 根目录（`@executable_path/libhynisloader.dylib`）；导出未签名 IPA + 转换后的光影包 |
+| 光影加载（可选） | 选择 `.mcpack` / `.zip`；读取目标 IPA 的 RenderDragon material 版本（支持 v22/v23/v25/v26/v28），校验 manifest/renderer/Metal；兼容带注释的 manifest 和外层多平台合集包；旧版 material 自动转换到目标 v26/v28；HynisLoader 仍按旧路径注入 `.app` 根目录（`@executable_path/libhynisloader.dylib`）；导出未签名 IPA + 转换后的光影包 |
 | 重打包 | 逐 entry 拷贝，只有主程序重新 deflate；保留压缩方式、时间戳、属性、注释 |
 | 自校验 | 重新打开产物、在补丁偏移回读 8 字节比对，不一致就删掉输出 |
 
@@ -46,7 +46,7 @@
 - **资源**：资源卡片提供「下载成品包」（网盘）和「打开 GitHub 仓库」两个入口
 - **调试日志**：可开启、可分享（失败弹窗内也能直接发）、可清理
 - **分区标题图标**：新 UI 和经典样式在 iOS 13+ 用 SF Symbols 图标，iOS 12 用内置矢量图标；经典样式使用无底色图标，不再强制叠加「N · 标题」编号
-- **启动检查更新 / 应用内下载更新**：读取 GitHub Releases 最新版本，有新版弹更新日志；点「更新」后在 App 内下载 IPA（显示进度、可取消）。若当前 App 是通过 TrollStore 安装的，下载完成后自动交给 TrollStore 安装；否则自动打开系统分享面板，让你选择 ESign / Feather / AltStore 等签名软件重签安装。更新面板会显示检测到的安装方式；下载后会校验 ZIP、Info.plist、版本号和 GitHub 提供的 SHA-256 摘要（没有摘要时沿用原有校验）；安装新版本后首次启动会自动清理下载好的更新包
+- **启动检查更新 / 应用内下载更新**：读取 GitHub Releases 最新版本，有新版弹更新日志；点「更新」后在 App 内下载 IPA（显示进度、可取消）。若当前 App 是通过 TrollStore 安装的，下载完成后自动交给 TrollStore 安装；否则自动打开系统分享面板，让你选择 ESign / Feather / AltStore 等签名软件重签安装。更新面板会显示检测到的安装方式；下载地址必须是 GitHub 的 HTTPS 发布地址，下载后会校验 ZIP、Info.plist、版本号和 GitHub 提供的 SHA-256 摘要，缺少摘要或校验失败会拒绝更新；安装新版本后首次启动会自动清理下载好的更新包
 - **检测能否处理**：处理前可点「检测能否处理」，检测内容按当前模式变化：`仅去 OreUI`、或没有选光影包的 `去 OreUI + 注入` 检测 `getTechStackForScreen`；`仅光影` 与带光影包的 `去 OreUI + 注入` 改为检查 RenderDragon/material 版本、HynisLoader 和光影包校验结果，不再错误地显示 OreUI 定位信息。结果面板可滚动，显示目标版本、material 版本、光影包统计或失败原因，可直接「开始处理」或「关闭」；只有检查通过才显示「开始处理」
 - **处理中可取消**：长时间处理时右上角出现「取消」，屏幕保持常亮，避免自动锁屏；批量处理也能中途取消
 - **磁盘空间检查**：开始前确认「源包 + 解出的主程序 + 64 MB」的空间，不够会直接提示所需和可用容量
@@ -145,13 +145,13 @@ clang -target arm64-apple-ios12.0 -isysroot "$SDK" -fobjc-arc -O2 \
      `HyniSign` 会 hook `SecItemAdd/CopyMatching/Update/Delete`、`SecKeyCreateRandomKey/GeneratePair`，
      把签名/钥匙串校验「脱敏」，这样**不用巨魔、只用证书重签也能登录 Xbox 账户**；
      `libhynisloader` 负责装载资源包，`HyniSwizzleFPS` 解帧率上限。
-   - **仅光影**：保留 OreUI，只注入 `libhynisloader`；选择的 `.mcpack` / `.zip` 会先校验目标 material 版本和 iOS Metal，必要时自动转换为目标版本，再导出为 `*_ios_<版本>.mcpack`。
+   - **仅光影**：保留 OreUI，只注入 `libhynisloader`；选择的 `.mcpack` / `.zip` 会先校验目标 material 版本和 iOS Metal，必要时自动转换为目标版本（支持目标 v26 和 1.27 预览的 v28），再导出为 `*_ios_<版本>.mcpack`。
    - “去 OreUI + 注入”如果同时选择光影包，就是“去 OreUI + 光影”；也会校验并导出光影包。
-   - **光影包**一行在“去 OreUI + 注入”和“仅光影”模式显示；点它选择 `.mcpack` / `.zip`，再点一次可更换/移除。
+   - **光影包**一行在“去 OreUI + 注入”和“仅光影”模式显示；点它选择 `.mcpack` / `.zip`。再次点开可更换、移除或清理全部已保存光影包；移除/清理会删除 App 数据目录里对应的文件。导入的多平台合集包会自动列出 iOS/Hynis 内包供选择（如标准版/Lite）。
 3. 点「开始处理」，进度条走完会生成产物；处理中可点右上角「取消」；不需要的包在列表里**左滑 → 删除**即可清掉
 4. 产物出现在列表里后，**左滑 / 长按 → 分享**，用你的证书给**这个产物**签一次名再安装
 
-> 光影包：校验 Android GLSL/ESSL 与 iOS Metal 平台、`manifest.json`、`renderer/` 和 material 格式；v22/v23/v25/v26 的旧版 material 会自动转换到目标版本，无法解析、加密或包含不支持的平台时会阻断。App 无法直接写入 Minecraft 沙盒，因此采用方案 B：把导出的 `.mcpack` 导入 Minecraft，在 Global Resource Packs 中启用，再安装重签后的 IPA。HynisLoader 使用 App 内已有的 1.4.3 二进制，注入路径仍是旧的 `.app` 根目录，不新增 `Frameworks/` 路径。
+> 光影包：校验 Android GLSL/ESSL 与 iOS Metal 平台、`manifest.json`、`renderer/` 和 material 格式；v22/v23/v25/v26 的旧版 material 会自动转换到目标 v26 或 v28，v28 目前不能降级转换到旧版本；无法解析、加密或包含不支持的平台时会阻断。App 无法直接写入 Minecraft 沙盒，因此采用方案 B：把导出的 `.mcpack` 导入 Minecraft，在 Global Resource Packs 中启用，再安装重签后的 IPA。HynisLoader 使用 App 内已有的 1.4.3 二进制，注入路径仍是旧的 `.app` 根目录，不新增 `Frameworks/` 路径。
 
 > 注入模式要求主程序头部有足够空闲空间（正常 Minecraft 包有 40 KB 左右）；
 > 空间不够会直接报错而不是硬改。产物里 3 个 dylib 都已放进 `.app` 并带上 0755 权限，
@@ -185,7 +185,7 @@ OreUIPatcher locate ./minecraftpe                   # 只定位，不写文件
 
 - 奕帆雨顺的 B 站空间：<https://space.bilibili.com/498528472/>
 - 樱花祭喵的 B 站空间：<https://space.bilibili.com/648037057>
-- xiaoli 的 QQ 空间：<https://3946972582.qzone.qq.com/>
+- xiaoli 的 B 站空间：<https://b23.tv/tUm3CPv>
 - 银果集团的 B 站空间：<https://b23.tv/uLw0ctk>
 - 开朗的2年的 B 站空间：<https://b23.tv/IMDsTrm>
 - 反馈 & 交流 QQ 群：**1125588087**

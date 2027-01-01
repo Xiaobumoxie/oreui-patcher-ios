@@ -198,10 +198,12 @@ static int OPMaterialExportDecision(NSData *data, uint64_t targetVersion,
     if (op_material_detect_format(data.bytes, data.length, &format,
                                   ferr, sizeof(ferr)) == 0) {
         BOOL needs = (format.version != targetVersion);
-        if (!needs && targetVersion == 26 && targetIteration >= 0) {
+        if (!needs && (targetVersion == 26 || targetVersion == 28) && targetIteration >= 0) {
             needs = (format.iteration != targetIteration);
         }
-        if (needs && !(targetVersion == 26 && targetIteration >= 0)) {
+        BOOL canConvert = (targetVersion == 26 || targetVersion == 28) &&
+            targetIteration >= 0 && format.version <= 26;
+        if (needs && !canConvert) {
             if (why) *why = [NSString stringWithFormat:
                 @"material v%u.%d 无法自动转换到目标 v%llu",
                 format.version, format.iteration, (unsigned long long)targetVersion];
@@ -233,6 +235,47 @@ static int OPMaterialExportDecision(NSData *data, uint64_t targetVersion,
     return 0;
 }
 
+/* Minecraft's resource-pack JSON parser accepts comments, while
+   NSJSONSerialization does not.  Strip line and block comments outside
+   strings, plus a leading UTF-8 BOM, before parsing manifests. */
+static NSString * _Nullable OPStripJSONComments(NSString *text)
+{
+    if (text.length == 0) return text;
+    NSUInteger len = text.length;
+    unichar *chars = (unichar *)malloc(len * sizeof(unichar));
+    if (!chars) return nil;
+    [text getCharacters:chars range:NSMakeRange(0, len)];
+    NSUInteger out = 0;
+    BOOL inString = NO, escaped = NO, lineComment = NO, blockComment = NO;
+    for (NSUInteger i = 0; i < len; i++) {
+        unichar c = chars[i];
+        unichar next = (i + 1 < len) ? chars[i + 1] : 0;
+        if (lineComment) {
+            if (c == '\n' || c == '\r') { lineComment = NO; chars[out++] = c; }
+            continue;
+        }
+        if (blockComment) {
+            if (c == '*' && next == '/') { blockComment = NO; i++; }
+            continue;
+        }
+        if (inString) {
+            chars[out++] = c;
+            if (escaped) escaped = NO;
+            else if (c == '\\') escaped = YES;
+            else if (c == '"') inString = NO;
+            continue;
+        }
+        if (c == '"') { inString = YES; chars[out++] = c; continue; }
+        if (c == '/' && next == '/') { lineComment = YES; i++; continue; }
+        if (c == '/' && next == '*') { blockComment = YES; i++; continue; }
+        if (c == 0xFEFF && out == 0) continue;
+        chars[out++] = c;
+    }
+    NSString *result = [NSString stringWithCharacters:chars length:out];
+    free(chars);
+    return result;
+}
+
 @implementation OPShaderPackageValidator
 
 + (nullable OPShaderPackReport *)validatePack:(NSString *)packPath
@@ -258,15 +301,20 @@ static int OPMaterialExportDecision(NSData *data, uint64_t targetVersion,
     NSData *manifestData = OPReadZipEntry(&zr, (size_t)manifestIdx, 4u * 1024u * 1024u, errorOut);
     if (!manifestData) { zip_close(&zr); return nil; }
 
-    id manifest = [NSJSONSerialization JSONObjectWithData:manifestData options:0 error:NULL];
     BOOL nonUTF8Manifest = NO;
-    if (!manifest) {
-        NSString *text = [[NSString alloc] initWithData:manifestData
-                                               encoding:NSWindowsCP1252StringEncoding];
-        NSData *converted = text ? [text dataUsingEncoding:NSUTF8StringEncoding] : nil;
+    NSString *manifestText = [[NSString alloc] initWithData:manifestData
+                                                   encoding:NSUTF8StringEncoding];
+    if (!manifestText) {
+        manifestText = [[NSString alloc] initWithData:manifestData
+                                             encoding:NSWindowsCP1252StringEncoding];
+        nonUTF8Manifest = (manifestText != nil);
+    }
+    id manifest = nil;
+    if (manifestText) {
+        NSString *stripped = OPStripJSONComments(manifestText);
+        NSData *converted = [stripped dataUsingEncoding:NSUTF8StringEncoding];
         if (converted) {
             manifest = [NSJSONSerialization JSONObjectWithData:converted options:0 error:NULL];
-            nonUTF8Manifest = (manifest != nil);
         }
     }
     if (![manifest isKindOfClass:[NSDictionary class]]) {
@@ -343,15 +391,30 @@ static int OPMaterialExportDecision(NSData *data, uint64_t targetVersion,
             firstReadError = [NSString stringWithFormat:@"%@ 解析失败：%s", entryName, perr];
             break;
         }
+        unsigned metalCount = probe.metal_count;
+        unsigned androidCount = probe.android_count;
+        if (probe.version >= 28 && !probe.encrypted) {
+            OPMaterialPlatformCounts counts;
+            char cerr[256] = {0};
+            if (op_material_platform_counts(data.bytes, data.length,
+                                            &counts, cerr, sizeof(cerr)) == 0) {
+                metalCount = counts.metal;
+                androidCount = counts.android;
+            } else {
+                firstReadError = [NSString stringWithFormat:@"%@ 解析失败：%s",
+                                  entryName, cerr[0] ? cerr : "未知错误"];
+                break;
+            }
+        }
         [versionSet addObject:@(probe.version)];
-        if (probe.metal_count > 0) metal++;
-        if (probe.metal_count == 0 && probe.android_count > 0) androidOnly++;
+        if (metalCount > 0) metal++;
+        if (metalCount == 0 && androidCount > 0) androidOnly++;
         if (probe.encrypted) encrypted++;
         if (targetMaterialVersion != 0 && probe.version != targetMaterialVersion) mismatch++;
 
-        /* For v26 targets, also compare the format iteration so old v26
+        /* For v26/v28 targets, also compare the format iteration so older
            packs can be rewritten to the exact format shipped by the game. */
-        BOOL wantDetect = (targetMaterialVersion == 26) ||
+        BOOL wantDetect = (targetMaterialVersion == 26 || targetMaterialVersion == 28) ||
                           (probe.version != targetMaterialVersion);
         if (!probe.encrypted && wantDetect && !conversionError) {
             OPMaterialFormatInfo format;
@@ -359,11 +422,15 @@ static int OPMaterialExportDecision(NSData *data, uint64_t targetVersion,
             if (op_material_detect_format(data.bytes, data.length,
                                           &format, ferr, sizeof(ferr)) == 0) {
                 BOOL needs = (format.version != targetMaterialVersion);
-                if (!needs && targetMaterialVersion == 26 && targetFormatIteration >= 0) {
+                if (!needs && (targetMaterialVersion == 26 || targetMaterialVersion == 28) &&
+                    targetFormatIteration >= 0) {
                     needs = (format.iteration != targetFormatIteration);
                 }
                 if (needs) {
-                    if (targetMaterialVersion == 26 && targetFormatIteration >= 0) {
+                    BOOL canConvert = (targetMaterialVersion == 26 ||
+                                       targetMaterialVersion == 28) &&
+                        targetFormatIteration >= 0 && format.version <= 26;
+                    if (canConvert) {
                         needsConversion = YES;
                         convertible++;
                     } else if (format.version != targetMaterialVersion) {
@@ -630,6 +697,83 @@ static int OPMaterialExportDecision(NSData *data, uint64_t targetVersion,
     result.path = dest;
     result.convertedMaterialCount = converted;
     return result;
+}
+
++ (NSArray<NSDictionary<NSString *, id> *> *)nestedPacksInWrapper:(NSString *)packPath
+                                                              error:(NSString * _Nullable * _Nullable)errorOut
+{
+    NSMutableArray<NSDictionary<NSString *, id> *> *candidates = [NSMutableArray array];
+    zip_reader zr;
+    memset(&zr, 0, sizeof(zr));
+    char zerr[512] = {0};
+    if (zip_open(&zr, packPath.fileSystemRepresentation, zerr, sizeof(zerr)) != 0) {
+        OPSetError(errorOut, [NSString stringWithFormat:@"不是有效的 mcpack/zip：%s", zerr]);
+        return candidates;
+    }
+    if (zip_find(&zr, "manifest.json") >= 0) {
+        zip_close(&zr);
+        return candidates;   /* 已经是单包，不需要内层选择 */
+    }
+    for (size_t i = 0; i < zr.n; i++) {
+        if (zr.ents[i].usize == 0) continue;
+        NSString *name = [NSString stringWithUTF8String:zr.ents[i].name];
+        if (!name || [name containsString:@"__MACOSX/"]) continue;
+        if (![name.lowercaseString hasSuffix:@".mcpack"]) continue;
+        [candidates addObject:@{@"name": name, @"size": @(zr.ents[i].usize)}];
+    }
+    zip_close(&zr);
+    [candidates sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        NSString *an = a[@"name"], *bn = b[@"name"];
+        BOOL ai = [an rangeOfString:@"ios" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                  [an rangeOfString:@"hynis" options:NSCaseInsensitiveSearch].location != NSNotFound;
+        BOOL bi = [bn rangeOfString:@"ios" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                  [bn rangeOfString:@"hynis" options:NSCaseInsensitiveSearch].location != NSNotFound;
+        if (ai != bi) return ai ? NSOrderedAscending : NSOrderedDescending;
+        return [an localizedStandardCompare:bn];
+    }];
+    return candidates;
+}
+
++ (nullable NSString *)extractNestedPack:(NSString *)packPath
+                                  entry:(NSString *)entryName
+                                 toPath:(NSString *)destinationPath
+                                  error:(NSString * _Nullable * _Nullable)errorOut
+{
+    zip_reader zr;
+    memset(&zr, 0, sizeof(zr));
+    char zerr[512] = {0};
+    if (zip_open(&zr, packPath.fileSystemRepresentation, zerr, sizeof(zerr)) != 0) {
+        OPSetError(errorOut, [NSString stringWithFormat:@"不是有效的 mcpack/zip：%s", zerr]);
+        return nil;
+    }
+    long idx = zip_find(&zr, entryName.UTF8String);
+    if (idx < 0) {
+        zip_close(&zr);
+        OPSetError(errorOut, @"合集包里找不到选中的内层光影包");
+        return nil;
+    }
+    NSString *partial = [destinationPath stringByAppendingString:@".partial"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath:destinationPath.stringByDeletingLastPathComponent
+  withIntermediateDirectories:YES attributes:nil error:NULL];
+    [fm removeItemAtPath:partial error:NULL];
+    if (zip_extract(&zr, (size_t)idx, partial.fileSystemRepresentation,
+                    zerr, sizeof(zerr)) != 0) {
+        zip_close(&zr);
+        [fm removeItemAtPath:partial error:NULL];
+        OPSetError(errorOut, [NSString stringWithFormat:@"解出内层光影包失败：%s", zerr]);
+        return nil;
+    }
+    zip_close(&zr);
+    [fm removeItemAtPath:destinationPath error:NULL];
+    NSError *moveError = nil;
+    if (![fm moveItemAtPath:partial toPath:destinationPath error:&moveError]) {
+        [fm removeItemAtPath:partial error:NULL];
+        OPSetError(errorOut, [NSString stringWithFormat:@"保存内层光影包失败：%@",
+                              moveError.localizedDescription ?: @"未知错误"]);
+        return nil;
+    }
+    return destinationPath;
 }
 
 @end

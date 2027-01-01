@@ -51,6 +51,12 @@ NS_ASSUME_NONNULL_BEGIN
                         targetMaterialVersion:(uint64_t)targetMaterialVersion
                       targetFormatIteration:(int)targetFormatIteration
                                         error:(NSString * _Nullable * _Nullable)errorOut;
++ (NSArray<NSDictionary<NSString *, id> *> *)nestedPacksInWrapper:(NSString *)packPath
+                                                              error:(NSString * _Nullable * _Nullable)errorOut;
++ (nullable NSString *)extractNestedPack:(NSString *)packPath
+                                  entry:(NSString *)entryName
+                                 toPath:(NSString *)destinationPath
+                                  error:(NSString * _Nullable * _Nullable)errorOut;
 @end
 
 @interface OPShaderExportResult : NSObject

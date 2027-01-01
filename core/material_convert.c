@@ -42,6 +42,11 @@ static const char *const kP26_2[] = {
 };
 
 typedef struct {
+    const uint8_t *data;
+    uint32_t len;
+} MPShaderRef;
+
+typedef struct {
     const uint8_t *p;
     size_t len;
     size_t off;
@@ -64,6 +69,10 @@ typedef struct {
     int in_platform_count;
     const char *const *out_platforms;
     int out_platform_count;
+    MPShaderRef *out_shaders;
+    uint32_t out_shader_count;
+    uint32_t out_shader_cap;
+    OPMaterialPlatformCounts *counts;
     char *err;
     size_t errlen;
     int failed;
@@ -90,6 +99,7 @@ static int mp_list_count(const char *const *list)
 
 static const char *const *mp_platforms(uint32_t version, int iteration)
 {
+    if (version == 28) return kP26_2;
     if (version == 26) return iteration >= 2 ? kP26_2 : kP25_1;
     if (version == 25) return iteration >= 1 ? kP25_1 : kP25_0;
     if (version == 23) return kP22;
@@ -103,6 +113,7 @@ static int mp_max_iteration(uint32_t version)
     if (version == 23) return 0;
     if (version == 25) return 1;
     if (version == 26) return 2;
+    if (version == 28) return 0;
     return -1;
 }
 
@@ -198,6 +209,17 @@ static int mp_stage_index(const uint8_t *s, uint32_t n)
     return -1;
 }
 
+static void mp_count_platform(MPCtx *c, const uint8_t *s, uint32_t n)
+{
+    if (!c->counts) return;
+    if (mp_noteq(s, n, "Metal")) c->counts->metal++;
+    else if (n >= 4 && (memcmp(s, "ESSL", 4) == 0 || memcmp(s, "GLSL", 4) == 0)) {
+        c->counts->android++;
+    } else {
+        c->counts->other++;
+    }
+}
+
 static const char *mp_map_platform(const char *name,
                                    const char *const *dst, int dst_count)
 {
@@ -285,6 +307,25 @@ static int mp_wpatch_u16(MPCtx *c, size_t pos, uint16_t v)
     }
     c->w->p[pos] = (uint8_t)(v & 0xFF);
     c->w->p[pos + 1] = (uint8_t)(v >> 8);
+    return 0;
+}
+
+static int mp_add_shader_ref(MPCtx *c, const uint8_t *data, uint32_t len)
+{
+    if (c->out_shader_count == c->out_shader_cap) {
+        uint32_t cap = c->out_shader_cap ? c->out_shader_cap * 2 : 16;
+        MPShaderRef *refs = (MPShaderRef *)realloc(c->out_shaders,
+                                                   (size_t)cap * sizeof(*refs));
+        if (!refs) {
+            mp_err(c, "out of memory");
+            return -1;
+        }
+        c->out_shaders = refs;
+        c->out_shader_cap = cap;
+    }
+    c->out_shaders[c->out_shader_count].data = data;
+    c->out_shaders[c->out_shader_count].len = len;
+    c->out_shader_count++;
     return 0;
 }
 
@@ -444,11 +485,44 @@ static int mp_shader_input(MPCtx *c)
 /* Returns 1 when a shader was kept in the output, 0 when dropped/validated only. */
 static int mp_shader(MPCtx *c, int *kept)
 {
-    const uint8_t *stage_name, *platform_name;
-    uint32_t stage_len, platform_len;
-    uint8_t stage_idx, platform_idx;
+    const uint8_t *stage_name = NULL, *platform_name = NULL;
+    uint32_t stage_len = 0, platform_len = 0;
+    uint8_t stage_idx = 0, platform_idx = 0;
     const char *mapped = NULL;
     int write_shader = 0;
+
+    /* v28 shader definitions only store the stage/platform indexes and a
+       reference into the global shader table appended after all passes. */
+    if (c->in_version >= 28) {
+        if (mp_u8(c, &stage_idx) != 0 || mp_u8(c, &platform_idx) != 0) return -1;
+        if (stage_idx >= kStageCount) {
+            mp_err(c, "material shader stage 索引无效");
+            return -1;
+        }
+        if (platform_idx >= c->in_platform_count) {
+            mp_err(c, "material shader 平台索引无效");
+            return -1;
+        }
+        if (c->counts) {
+            const char *pname = c->in_platforms[platform_idx];
+            mp_count_platform(c, (const uint8_t *)pname, (uint32_t)strlen(pname));
+        }
+        uint16_t input_count;
+        if (mp_u16(c, &input_count) != 0) return -1;
+        for (uint16_t i = 0; i < input_count; i++) {
+            if (mp_shader_input(c) != 0) return -1;
+        }
+        uint64_t hash;
+        if (mp_u64(c, &hash) != 0) return -1;
+        uint32_t shader_index;
+        if (mp_u32(c, &shader_index) != 0) return -1;
+        if (c->w) {
+            mp_err(c, "v28 只支持原样复制，不支持在转换路径中重写");
+            return -1;
+        }
+        (void)hash; (void)shader_index;
+        return 0;
+    }
 
     if (mp_str(c, &stage_name, &stage_len) != 0) return -1;
     if (mp_str(c, &platform_name, &platform_len) != 0) return -1;
@@ -465,6 +539,7 @@ static int mp_shader(MPCtx *c, int *kept)
         mp_err(c, "material shader 平台名称/索引不匹配");
         return -1;
     }
+    if (c->counts) mp_count_platform(c, platform_name, platform_len);
     mapped = mp_map_platform(c->in_platforms[pi], c->out_platforms, c->out_platform_count);
     write_shader = (c->w != NULL && mapped != NULL);
     int out_idx = -1;
@@ -475,9 +550,13 @@ static int mp_shader(MPCtx *c, int *kept)
         if (out_idx < 0) write_shader = 0;
     }
     if (write_shader) {
-        if (mp_wstrn(c, stage_name, stage_len) != 0) return -1;
-        if (mp_wstrn(c, (const uint8_t *)mapped, (uint32_t)strlen(mapped)) != 0) return -1;
-        if (mp_wu8(c, stage_idx) != 0 || mp_wu8(c, (uint8_t)out_idx) != 0) return -1;
+        if (c->out_version >= 28) {
+            if (mp_wu8(c, stage_idx) != 0 || mp_wu8(c, (uint8_t)out_idx) != 0) return -1;
+        } else {
+            if (mp_wstrn(c, stage_name, stage_len) != 0) return -1;
+            if (mp_wstrn(c, (const uint8_t *)mapped, (uint32_t)strlen(mapped)) != 0) return -1;
+            if (mp_wu8(c, stage_idx) != 0 || mp_wu8(c, (uint8_t)out_idx) != 0) return -1;
+        }
     }
 
     uint16_t input_count;
@@ -511,8 +590,13 @@ static int mp_shader(MPCtx *c, int *kept)
     if (mp_u32(c, &blob_len) != 0) return -1;
     if (mp_take(c, blob_len, &blob) != 0) return -1;
     if (write_shader) {
-        if (mp_wu32(c, blob_len) != 0) return -1;
-        if (mp_wraw(c, blob, blob_len) != 0) return -1;
+        if (c->out_version >= 28) {
+            if (mp_add_shader_ref(c, blob, blob_len) != 0) return -1;
+            if (mp_wu32(c, c->out_shader_count - 1) != 0) return -1;
+        } else {
+            if (mp_wu32(c, blob_len) != 0) return -1;
+            if (mp_wraw(c, blob, blob_len) != 0) return -1;
+        }
     }
     if (kept && write_shader) (*kept)++;
     return 0;
@@ -598,7 +682,7 @@ static int mp_pass(MPCtx *c)
         if (c->w) { if (mp_wstrn(c, key, key_len) != 0) return -1; }
 
         uint16_t value_count;
-        if (c->in_version == 26) {
+        if (c->in_version >= 26) {
             if (mp_u16(c, &value_count) != 0) return -1;
         } else {
             value_count = 1;
@@ -626,9 +710,12 @@ static int mp_pass(MPCtx *c)
 static int mp_parse_layout(const uint8_t *data, size_t len,
                            uint32_t version, int iteration,
                            MPWriter *out, uint32_t out_version, int out_iteration,
+                           OPMaterialPlatformCounts *countsOut,
                            char *err, size_t errlen)
 {
     MPCtx c;
+    OPMaterialPlatformCounts counts;
+    memset(&counts, 0, sizeof(counts));
     memset(&c, 0, sizeof(c));
     c.r.p = data;
     c.r.len = len;
@@ -641,93 +728,119 @@ static int mp_parse_layout(const uint8_t *data, size_t len,
     c.in_platform_count = mp_list_count(c.in_platforms);
     c.out_platforms = mp_platforms(out_version, out_iteration);
     c.out_platform_count = mp_list_count(c.out_platforms);
+    c.counts = countsOut ? &counts : NULL;
     c.err = err;
     c.errlen = errlen;
     if (!c.in_platforms || !c.out_platforms) {
         mp_err(&c, "不支持该 material 格式版本");
-        return -1;
+        goto fail;
     }
 
     uint64_t magic, stored_version;
     const uint8_t *def;
     uint32_t def_len;
     uint32_t encryption;
-    if (mp_u64(&c, &magic) != 0) return -1;
+    if (mp_u64(&c, &magic) != 0) goto fail;
     if (magic != MP_MAGIC) {
         mp_err(&c, "不是 RenderDragon material（magic 不匹配）");
-        return -1;
+        goto fail;
     }
-    if (mp_str(&c, &def, &def_len) != 0) return -1;
+    if (mp_str(&c, &def, &def_len) != 0) goto fail;
     if (!mp_noteq(def, def_len, kDef)) {
         mp_err(&c, "不是 RenderDragon CompiledMaterialDefinition");
-        return -1;
+        goto fail;
     }
-    if (mp_u64(&c, &stored_version) != 0) return -1;
+    if (mp_u64(&c, &stored_version) != 0) goto fail;
     if (stored_version != version) {
         mp_err(&c, "material 版本字段不一致");
-        return -1;
+        goto fail;
     }
-    if (mp_u32(&c, &encryption) != 0) return -1;
+    if (mp_u32(&c, &encryption) != 0) goto fail;
     if (encryption != MP_ENCRYPTION_NONE) {
         mp_err(&c, "material 已加密，无法解析或转换");
-        return -1;
+        goto fail;
     }
-    if (!out && (version > 26 || mp_max_iteration(version) < 0)) {
+    if (!out && (version > 28 || mp_max_iteration(version) < 0)) {
         mp_err(&c, "不支持该 material 版本（%u）", (unsigned)version);
-        return -1;
+        goto fail;
     }
 
     if (c.w) {
         if (mp_wu64(&c, MP_MAGIC) != 0 ||
             mp_wstrn(&c, (const uint8_t *)kDef, (uint32_t)strlen(kDef)) != 0 ||
             mp_wu64(&c, c.out_version) != 0 ||
-            mp_wu32(&c, MP_ENCRYPTION_NONE) != 0) return -1;
+            mp_wu32(&c, MP_ENCRYPTION_NONE) != 0) goto fail;
     }
 
-    if (mp_copy_str(&c) != 0) return -1;
+    if (mp_copy_str(&c) != 0) goto fail;
 
     int has_parent;
-    if (mp_bool(&c, &has_parent) != 0) return -1;
-    if (c.w) { if (mp_wbool(&c, has_parent) != 0) return -1; }
+    if (mp_bool(&c, &has_parent) != 0) goto fail;
+    if (c.w) { if (mp_wbool(&c, has_parent) != 0) goto fail; }
     if (has_parent) {
-        if (mp_copy_str(&c) != 0) return -1;
+        if (mp_copy_str(&c) != 0) goto fail;
     }
 
     uint8_t buffer_count;
-    if (mp_u8(&c, &buffer_count) != 0) return -1;
-    if (c.w) { if (mp_wu8(&c, buffer_count) != 0) return -1; }
+    if (mp_u8(&c, &buffer_count) != 0) goto fail;
+    if (c.w) { if (mp_wu8(&c, buffer_count) != 0) goto fail; }
     for (uint8_t i = 0; i < buffer_count; i++) {
-        if (mp_buffer(&c) != 0) return -1;
+        if (mp_buffer(&c) != 0) goto fail;
     }
 
     uint16_t uniform_count;
-    if (mp_u16(&c, &uniform_count) != 0) return -1;
-    if (c.w) { if (mp_wu16(&c, uniform_count) != 0) return -1; }
+    if (mp_u16(&c, &uniform_count) != 0) goto fail;
+    if (c.w) { if (mp_wu16(&c, uniform_count) != 0) goto fail; }
     for (uint16_t i = 0; i < uniform_count; i++) {
-        if (mp_uniform(&c) != 0) return -1;
+        if (mp_uniform(&c) != 0) goto fail;
     }
 
-    if (mp_overrides(&c) != 0) return -1;
+    if (mp_overrides(&c) != 0) goto fail;
 
     uint16_t pass_count;
-    if (mp_u16(&c, &pass_count) != 0) return -1;
-    if (c.w) { if (mp_wu16(&c, pass_count) != 0) return -1; }
+    if (mp_u16(&c, &pass_count) != 0) goto fail;
+    if (c.w) { if (mp_wu16(&c, pass_count) != 0) goto fail; }
     for (uint16_t i = 0; i < pass_count; i++) {
-        if (mp_pass(&c) != 0) return -1;
+        if (mp_pass(&c) != 0) goto fail;
+    }
+
+    if (c.in_version >= 28) {
+        uint32_t shader_count;
+        if (mp_u32(&c, &shader_count) != 0) goto fail;
+        for (uint32_t i = 0; i < shader_count; i++) {
+            uint32_t n;
+            const uint8_t *blob;
+            if (mp_u32(&c, &n) != 0) goto fail;
+            if (mp_take(&c, n, &blob) != 0) goto fail;
+        }
+    }
+
+    if (c.w && c.out_version >= 28) {
+        if (mp_wu32(&c, c.out_shader_count) != 0) goto fail;
+        for (uint32_t i = 0; i < c.out_shader_count; i++) {
+            if (mp_wu32(&c, c.out_shaders[i].len) != 0) goto fail;
+            if (mp_wraw(&c, c.out_shaders[i].data, c.out_shaders[i].len) != 0) goto fail;
+        }
     }
 
     uint64_t end_magic;
-    if (mp_u64(&c, &end_magic) != 0) return -1;
+    if (mp_u64(&c, &end_magic) != 0) goto fail;
     if (end_magic != MP_MAGIC) {
         mp_err(&c, "material 结尾 magic 不匹配");
-        return -1;
+        goto fail;
     }
     if (c.r.off != c.r.len) {
         mp_err(&c, "material 末尾还有 %zu 字节无法识别", c.r.len - c.r.off);
-        return -1;
+        goto fail;
     }
-    if (c.w) { if (mp_wu64(&c, MP_MAGIC) != 0) return -1; }
+    if (c.w) { if (mp_wu64(&c, MP_MAGIC) != 0) goto fail; }
+    if (countsOut) *countsOut = counts;
+    free(c.out_shaders);
     return 0;
+
+fail:
+    free(c.out_shaders);
+    return -1;
 }
 
 static int mp_peek_header(const uint8_t *data, size_t len,
@@ -755,7 +868,7 @@ static int mp_peek_header(const uint8_t *data, size_t len,
     off += def_len;
     uint64_t v = 0;
     for (int i = 0; i < 8; i++) v |= (uint64_t)data[off + i] << (8 * i);
-    if (v < 22 || v > 26 || mp_max_iteration((uint32_t)v) < 0) {
+    if (v < 22 || v > 28 || mp_max_iteration((uint32_t)v) < 0) {
         if (err && errlen) snprintf(err, errlen, "不支持的 material 版本 %llu",
                                     (unsigned long long)v);
         return -1;
@@ -778,7 +891,7 @@ int op_material_detect_format(const uint8_t *data, size_t len,
     char last_err[256] = {0};
     for (int it = max_it; it >= 0; it--) {
         char e[256] = {0};
-        if (mp_parse_layout(data, len, version, it, NULL, version, it,
+        if (mp_parse_layout(data, len, version, it, NULL, version, it, NULL,
                             e, sizeof(e)) == 0) {
             out->version = version;
             out->iteration = it;
@@ -788,6 +901,21 @@ int op_material_detect_format(const uint8_t *data, size_t len,
     }
     if (err && errlen) snprintf(err, errlen, "material 格式识别失败：%s", last_err);
     return -1;
+}
+
+int op_material_platform_counts(const uint8_t *data, size_t len,
+                                OPMaterialPlatformCounts *out,
+                                char *err, size_t errlen)
+{
+    if (!data || !out) {
+        if (err && errlen) snprintf(err, errlen, "material 参数无效");
+        return -1;
+    }
+    OPMaterialFormatInfo info;
+    if (op_material_detect_format(data, len, &info, err, errlen) != 0) return -1;
+    return mp_parse_layout(data, len, info.version, info.iteration,
+                           NULL, info.version, info.iteration, out,
+                           err, errlen);
 }
 
 int op_material_convert_to(const uint8_t *data, size_t len,
@@ -801,20 +929,27 @@ int op_material_convert_to(const uint8_t *data, size_t len,
     }
     *out = NULL;
     *outlen = 0;
-    if (target_version != 26) {
+    if (target_version != 26 && target_version != 28) {
         if (err && errlen) snprintf(err, errlen,
-            "当前只支持转换为 material v26（目标 v%u）", (unsigned)target_version);
+            "当前只支持转换为 material v26 或 v28（目标 v%u）", (unsigned)target_version);
         return -1;
     }
     int target_max = mp_max_iteration(target_version);
     if (target_iteration < 0 || target_iteration > target_max) {
         if (err && errlen) snprintf(err, errlen,
-            "material v26 格式迭代 %d 无效（0-%d）", target_iteration, target_max);
+            "material v%u 格式迭代 %d 无效（0-%d）",
+            (unsigned)target_version, target_iteration, target_max);
         return -1;
     }
 
     OPMaterialFormatInfo info;
     if (op_material_detect_format(data, len, &info, err, errlen) != 0) return -1;
+    if (info.version >= 28 && target_version < 28) {
+        if (err && errlen) snprintf(err, errlen,
+            "暂不支持将 material v%u 转换到 v%u", (unsigned)info.version,
+            (unsigned)target_version);
+        return -1;
+    }
 
     if (info.version == target_version && info.iteration == target_iteration) {
         uint8_t *copy = (uint8_t *)malloc(len ? len : 1);
@@ -832,7 +967,7 @@ int op_material_convert_to(const uint8_t *data, size_t len,
     memset(&w, 0, sizeof(w));
     char local_err[256] = {0};
     if (mp_parse_layout(data, len, info.version, info.iteration,
-                        &w, target_version, target_iteration,
+                        &w, target_version, target_iteration, NULL,
                         local_err, sizeof(local_err)) != 0) {
         free(w.p);
         if (err && errlen) snprintf(err, errlen, "%s", local_err[0] ? local_err : "转换失败");

@@ -2,6 +2,31 @@
 
 环境：iPad · iPadOS 17.2 · roothide（越狱）· clang 14.0.0 · iPhoneOS16.5 SDK · 全流程在 iPad 本机完成。
 
+## 1.10.2（build 90，正式版）
+
+- 版本：1.10.2 (build 90)；界面、关于面板、调试卡片和诊断日志只显示版本号与构建号，不含测试标记。
+- **更新检查安全**：更新地址只接受 HTTPS 且属于 GitHub 发布地址：`github.com` 下必须是本仓库的 `/releases/download/` 路径，重定向只允许 GitHub 的 `objects.githubusercontent.com` / `release-assets.githubusercontent.com` / `github-releases.githubusercontent.com`。明文 HTTP、其他域名和用户信息会被拒绝。
+- **更新包校验**：下载包必须带合法的 `sha256` 摘要；解析 Release 时会跳过缺少摘要、摘要格式错误或地址不受信任的 IPA 附件，不再回退到未校验附件；下载后缺少摘要、格式错误或哈希不一致都失败。没有可自动下载的安全更新时，更新面板会提示前往发布页手动下载。
+- **仅光影 / material v28**：`material_convert` 支持读取/写入 v28（版本 28、迭代 0），并可把 v22/v23/v25/v26 转换到目标 v28；v28 shader 定义使用 stage/platform 字节 + 全局 BGfx shader 索引，文件末尾新增全局 shader 表，平台列表沿用 v26.2。目标 IPA 为 1.27 预览（v28）时旧包会自动转换到 v28.0；v28 暂不支持降级到旧版本。v28 的包校验改用完整解析统计 Metal/Android 平台，避免误报没有 Metal。
+- **光影包兼容**：支持带 `//` / `/* ... */` 注释和 BOM 的 `manifest.json`；支持外层多平台合集包，自动列出并优先显示 iOS/Hynis 内包，多个版本时（如标准版/Lite）供用户选择。
+- **光影包文件管理**：当前光影包路径持久化，下次启动仍保留选择；选中新光影包后删除旧选择及其外层来源；「移除光影包」确认后删除当前包与来源外层；「清理全部光影包」删除 App Documents 中保存的 `.mcpack` 文件和当前 `.zip`；取消合集包选择会删除刚导入的外层包。
+- **提示文案**：批量处理暂不支持光影包时，提示改为「批量处理暂不支持光影包，请逐个 IPA 处理」，5 种语言同步。
+- **贡献者链接**：xiaoli 的链接改为「xiaoli 的 B 站空间」<https://b23.tv/tUm3CPv>。
+- **兼容与限制**：部署目标 iOS 12.0；HynisLoader 仍为 1.4.3；非 RenderDragon 资源包仍被拒绝；v28 转换包还需在 Minecraft 1.27 预览中实际加载确认。
+
+### 验证
+
+| 项 | 结果 |
+|---|---|
+| 构建 | 在 iPad 本机 `sh build.sh`，0 warning；`-Wunguarded-availability` 检查无警告 |
+| 回归 | `selftest` → `SELFTEST OK`；`updateparsetest`（10 个解析、8 个 URL 白名单、4 个校验用例）→ `UPDATEPARSETEST OK`；`settingsmigrationtest` 通过 |
+| 真实下载 | 对 v1.10.1 的 GitHub 附件测试：摘要匹配 `verified=1`；缺少摘要、错误摘要均 `verified=0`；`http://` 地址被拒绝 |
+| 仅光影 v28 | 从真实 1.27 预览 IPA 提取 material 生成的合成目标：`shaderinfo` → `materialVersion=28 materialIteration=0`；原 Redstone 包针对 1.27 目标 `pack.ok=1`、10 个 material 可转换到 v28.0；`shaderexport` 转换 10 个；导出包回读 `pack.ok=1`、`needsConversion=0`、版本 v28；FirmamentCraft 内层 iOS 包针对 1.27 可转换 6 个 |
+| manifest / 合集包 | 原 Redstone 的 `//` 注释直接通过校验；`FirmamentCraft` 外层包发现 6 个内包、iOS/Hynis 优先，提取标准版内包后通过校验；`[V11_2]` 无 renderer 仍按预期拒绝 |
+| v26 回归 | 1.26.71 目标下 Redstone `pack.ok=1`，1 个 material 转换到 v26.2 |
+| 界面 | 正式构建截图确认只显示「1.10.2 (90)」，没有测试版标记，贡献者显示「xiaoli 的 B 站空间」 |
+| 成品 | IPA 内 `Info.plist` 为 1.10.2 (90)，不含测试标记；发布包 607,148 字节，SHA-256 `3c2ae3f2face99ac51bdd199ec1cf30918ac0bd0b494aa58554589d1b03bd7b8` |
+
 ## 1.10.1（build 86，正式版）
 
 - 版本：1.10.1 (build 86)；界面、关于面板、调试卡片和诊断日志只显示版本号与构建号，不含测试标记。
@@ -231,7 +256,7 @@
 - **ZIP 写入 I/O 优化**：复制 31,888 个条目时复用同一个 1 MB 缓冲，不再逐条 `malloc/free`；提前预留中央目录缓冲；输出文件设置 1 MB stdio 缓冲。
 - **Mach-O 定位加速**：处理流程去掉 `mo_locate` 后再次调用 `mo_locate_and_patch` 造成的第二次完整定位，命中后直接把补丁写入 mmap。
 - **取消响应**：解包和主程序重压的进度回调现在可以返回取消；处理中取消会在当前 1 MB 数据块后停止，不再等整个主程序压缩阶段完成，并清理 `.partial` 和临时文件。
-- **更新包 SHA-256**：解析 GitHub release asset 的 `digest`（`sha256:...`），下载后在校验 ZIP / `Info.plist` / 版本号之外再校验文件 SHA-256；没有摘要时沿用原有校验。新增 SHA-256 校验失败的提示和解析测试。
+- **更新包 SHA-256**：解析 GitHub release asset 的 `digest`（`sha256:...`），下载后在校验 ZIP / `Info.plist` / 版本号之外再校验文件 SHA-256；没有摘要时沿用原有校验（1.10.2 起改为缺少摘要即拒绝）。新增 SHA-256 校验失败的提示和解析测试。
 
 ### 验证
 
@@ -240,7 +265,7 @@
 | 编译 | iPad 本机 `sh build.sh`，clang 14.0.0，0 warning；IPA 内 `Info.plist` 为 1.9.9 (73) |
 | 压缩预设 | 真实包 `Minecraft_1.26.71.01.ipa`（731,790,522 字节，主程序 317,467,536 字节）CLI 实测：快速(1) 13s / 731,591,468 字节；标准(6) 18s / 719,480,166 字节；更小(9) 21s / 719,233,034 字节；三次均 `OK` |
 | 取消 | `OP_CANCEL_AFTER_MS=8000` 处理同一大包，11s 时在 53% 的 Repacking 阶段停止（`FAILED: Cancelled`），没有留下输出或 `.partial` |
-| SHA 校验 | `updateparsetest` 的 digest 解析用例通过；`updatecheck` 从真实 GitHub 返回 v1.9.8 的摘要 `9a59115f...`；`downloadtest` 使用匹配摘要 `verified=1`，使用错误摘要 `verified=0` 并报 SHA-256 校验失败，无摘要时仍 `verified=1` |
+| SHA 校验 | `updateparsetest` 的 digest 解析用例通过；`updatecheck` 从真实 GitHub 返回 v1.9.8 的摘要 `9a59115f...`；`downloadtest` 使用匹配摘要 `verified=1`，使用错误摘要 `verified=0` 并报 SHA-256 校验失败，无摘要时仍 `verified=1`（1.10.2 起已改为拒绝） |
 | 界面 | 原有布局基本不变（不做手机 UI 重做）；处理卡片新增「压缩」设置行；包名/压缩选择改为自定义面板，预览 `preview/test199_bundle.png`、`test199_bundle_phone.png`、`test199_compression.png`、`test199_compression_phone.png`、`test199_phone.png`、`test199_phone_en.png`、`test199_phone_full.png` |
 | 词条 | 5 种语言各 201 条；missing-cjk 0、unused 0；未发现占位符不一致 |
 

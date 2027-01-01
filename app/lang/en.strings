@@ -97,7 +97,7 @@
 "本界面版由原「Minecraft iOS IPA Ore UI 自动处理工具 1.0.1」重制而来，打补丁思路与三个 dylib 均来自原作者。感谢以上人员对本项目的贡献与支持。" = "This UI build is remade from the original Minecraft iOS IPA Ore UI Auto Patcher 1.0.1. The patch approach and the three dylibs come from the original authors. Thanks to everyone above.";
 "奕帆雨顺的 B 站空间" = "Yifanyushun on Bilibili";
 "樱花祭喵的 B 站空间" = "SakuraFestivalNeko on Bilibili";
-"xiaoli 的 QQ 空间" = "xiaoli on Qzone";
+"xiaoli 的 B 站空间" = "xiaoli on Bilibili";
 "银果集团的 B 站空间" = "Yinguo Group on Bilibili";
 "已复制群号 1125588087" = "Group number copied";
 "没检测到 QQ，群号已复制" = "QQ not found — group number copied";
@@ -193,6 +193,8 @@
 "选择签名软件" = "Choose signing tool";
 "更新包版本不对：%@（需要 %@）" = "Wrong update version: %@ (expected %@)";
 "更新包 SHA-256 校验失败（文件可能不完整或来源不正确）" = "Update package SHA-256 verification failed (the file may be incomplete or from an unexpected source).";
+"没有可自动下载的更新包，或更新包未通过安全校验；请前往发布页手动下载。" = "There is no downloadable update package, or it failed the security check. Download it manually from the release page.";
+"这个文件包含多个光影包，请选择要使用的版本。" = "This file contains several shader packs. Choose the one to use.";
 "找不到 getTechStackForScreen：%s" = "getTechStackForScreen not found: %s";
 "下载中… %d%%" = "Downloading… %d%%";
 "正在检测：%@" = "Checking: %@";
@@ -208,7 +210,9 @@
 "未选择（可选）" = "None (optional)";
 "更换光影包" = "Replace shader pack";
 "移除光影包" = "Remove shader pack";
-"已移除光影包选择" = "Shader pack selection removed";
+"选择光影包" = "Choose shader pack";
+"清理全部光影包" = "Delete all shader packs";
+"会删除 App 数据目录中保存的 %lu 个光影包文件，且不可恢复。" = "This will delete %lu shader pack file(s) saved in the app's data directory. This cannot be undone.";
 "光影包必须是 .mcpack 或 .zip 文件" = "The shader pack must be a .mcpack or .zip file";
 "复制光影包失败：%@" = "Couldn't copy shader pack: %@";
 "已选择光影包：%@" = "Selected shader pack: %@";
@@ -225,7 +229,7 @@
 "光影包：%@（已转换 %lu 个 material 到 v%llu.%d）" = "Shader pack: %@ (converted %lu material(s) to v%llu.%d)";
 "✗ 光影包导出失败：%@" = "✗ Failed to export shader pack: %@";
 "完成：%@ + 光影包" = "Done: %@ + shader pack";
-"P0 批量处理暂不支持光影包，请逐个 IPA 处理" = "P0 batch processing doesn't support shader packs yet; process IPAs one at a time.";
+"批量处理暂不支持光影包，请逐个 IPA 处理" = "Batch processing doesn't support shader packs yet; process IPAs one at a time.";
 "产物校验失败（找不到主程序），已删除输出" = "Output validation failed (main executable missing); output deleted.";
 "RenderDragon：是" = "RenderDragon: Yes";
 "HynisLoader：已内置" = "HynisLoader: bundled";
