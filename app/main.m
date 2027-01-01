@@ -7013,8 +7013,8 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
                                     targetMaterialVersion:target.materialVersion
                                   targetFormatIteration:target.materialFormatIteration
                                               cancelled:OPCancelRequested
+                                           wasCancelled:&cancelled
                                                     error:&packError];
-            cancelled = !packOut && OPCancelRequested();
             if (packOut) [weakSelf engineProgress:1.0f status:T(@"完成")];
         }
 
@@ -9482,6 +9482,7 @@ static int runShaderExport(const char *ipaPath, const char *packPath, const char
         fprintf(stderr, "FAILED pack: %s\n", (report.failureMessage ?: @"unknown").UTF8String);
         return 1;
     }
+    BOOL exportCancelled = NO;
     OPShaderExportResult *result = [OPShaderPackageValidator
         exportPack:[NSString stringWithUTF8String:packPath]
         toDirectory:[NSString stringWithUTF8String:outDir]
@@ -9489,6 +9490,7 @@ static int runShaderExport(const char *ipaPath, const char *packPath, const char
         targetMaterialVersion:target.materialVersion
         targetFormatIteration:target.materialFormatIteration
         cancelled:OPCancelRequested
+        wasCancelled:&exportCancelled
         error:&err];
     if (!result) {
         fprintf(stderr, "FAILED export: %s\n", (err ?: @"unknown").UTF8String);

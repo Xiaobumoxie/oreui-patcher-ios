@@ -510,14 +510,15 @@ static int OPExportCancelled(void *context, uint64_t done, uint64_t total)
     return check();
 }
 
-static BOOL OPCopyShader(NSString *source, NSString *partial, BOOL (*cancelled)(void))
+static BOOL OPCopyShader(NSString *source, NSString *partial, BOOL (*cancelled)(void), BOOL *wasCancelled)
 {
     FILE *in = fopen(source.fileSystemRepresentation, "rb");
     if (!in) return NO;
     FILE *out = fopen(partial.fileSystemRepresentation, "wbx");
     BOOL ok = out != NULL;
     unsigned char buf[65536];
-    while (ok && !cancelled()) {
+    while (ok) {
+        if (cancelled()) { *wasCancelled = YES; break; }
         size_t n = fread(buf, 1, sizeof(buf), in);
         if (n && fwrite(buf, 1, n, out) != n) ok = NO;
         if (n < sizeof(buf)) {
@@ -527,16 +528,17 @@ static BOOL OPCopyShader(NSString *source, NSString *partial, BOOL (*cancelled)(
     }
     if (fclose(in) != 0) ok = NO;
     if (out && fclose(out) != 0) ok = NO;
-    return ok && !cancelled();
+    return ok && !*wasCancelled;
 }
 
 // 最后一次检查是取消截止点。开始正式保存后不撤销已发布的文件。
 static BOOL OPPublishShader(NSString *partial, NSString *dest, BOOL (*cancelled)(void),
-                            NSString **errorOut)
+                            BOOL *wasCancelled, NSString **errorOut)
 {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSError *error = nil;
     BOOL stopped = cancelled();
+    *wasCancelled = stopped;
     if (!stopped && [fm moveItemAtPath:partial toPath:dest error:&error]) return YES;
     [fm removeItemAtPath:partial error:NULL];
     OPSetError(errorOut, stopped ? @"已取消" : error.localizedDescription);
@@ -549,8 +551,10 @@ static BOOL OPPublishShader(NSString *partial, NSString *dest, BOOL (*cancelled)
                         targetMaterialVersion:(uint64_t)targetMaterialVersion
                       targetFormatIteration:(int)targetFormatIteration
                                   cancelled:(BOOL (*)(void))cancelled
+                               wasCancelled:(BOOL *)wasCancelled
                                         error:(NSString * _Nullable * _Nullable)errorOut
 {
+    *wasCancelled = NO;
     NSFileManager *fm = [NSFileManager defaultManager];
     if (![fm fileExistsAtPath:packPath]) {
         OPSetError(errorOut, @"源光影包不存在");
@@ -584,7 +588,7 @@ static BOOL OPPublishShader(NSString *partial, NSString *dest, BOOL (*cancelled)
     BOOL needsConversion = NO;
     NSString *decisionError = nil;
     for (size_t i = 0; i < scan.n && !decisionError; i++) {
-        if (cancelled()) { decisionError = @"已取消"; break; }
+        if (cancelled()) { *wasCancelled = YES; decisionError = @"已取消"; break; }
         const char *entryName = scan.ents[i].name;
         if (!OPIsRendererPath(entryName)) continue;
         size_t l = strlen(entryName);
@@ -616,12 +620,12 @@ static BOOL OPPublishShader(NSString *partial, NSString *dest, BOOL (*cancelled)
     result.convertedMaterialCount = 0;
 
     if (!needsConversion) {
-        if (!OPCopyShader(packPath, partial, cancelled)) {
+        if (!OPCopyShader(packPath, partial, cancelled, wasCancelled)) {
             [fm removeItemAtPath:partial error:NULL];
-            OPSetError(errorOut, cancelled() ? @"已取消" : @"复制光影包失败");
+            OPSetError(errorOut, *wasCancelled ? @"已取消" : @"复制光影包失败");
             return nil;
         }
-        if (!OPPublishShader(partial, dest, cancelled, errorOut)) return nil;
+        if (!OPPublishShader(partial, dest, cancelled, wasCancelled, errorOut)) return nil;
         return result;
     }
 
@@ -714,6 +718,7 @@ static BOOL OPPublishShader(NSString *partial, NSString *dest, BOOL (*cancelled)
     [fm removeItemAtPath:tmpPath error:NULL];
 
     if (cancelled()) {
+        *wasCancelled = YES;
         OPSetError(errorOut, @"已取消");
         rc = -1;
     }
@@ -737,7 +742,7 @@ static BOOL OPPublishShader(NSString *partial, NSString *dest, BOOL (*cancelled)
         OPSetError(errorOut, @"关闭光影包失败");
         return nil;
     }
-    if (!OPPublishShader(partial, dest, cancelled, errorOut)) return nil;
+    if (!OPPublishShader(partial, dest, cancelled, wasCancelled, errorOut)) return nil;
     result.convertedMaterialCount = converted;
     return result;
 }

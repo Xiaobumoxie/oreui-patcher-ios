@@ -260,3 +260,4 @@
 "正在导出光影包…" = "Exporting shader pack…";
 "关闭光影包失败" = "Failed to close shader pack";
 "复制光影包失败" = "Failed to copy shader pack";
+"无法创建输出文件" = "Cannot create output file";
