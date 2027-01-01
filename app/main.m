@@ -2530,7 +2530,12 @@ static const CGFloat kOPSwipeTotal  = kOPDeleteWidth + kOPShareWidth;
     if (animated && OPReduceMotionEnabled()) animated = NO;
     BOOL open = target > 0.0;
     self.swipeOpen = open;
-    self.checkLabel.hidden = open;
+    if (OPModernUIEnabled()) {
+        /* 新 UI 的圆环/复选框是独立视图；关闭滑动后不能把旧的字形圆环重新露出来。 */
+        self.checkLabel.hidden = YES;
+    } else {
+        self.checkLabel.hidden = open;
+    }
     _offset = target;
     if (open) { _deleteButton.hidden = NO; }
     _shareButton.hidden = (target < kOPSwipeTotal - 0.5);
@@ -7855,11 +7860,12 @@ static NSArray<NSDictionary<NSString *, id> *> *OPShaderDetectSections(
     UIStackView *info = [[UIStackView alloc] initWithArrangedSubviews:@[
         [self creditsInfoRow:T(@"项目作者") value:@"xiaoli、银果集团"],
         [self creditsInfoRow:T(@"逆向与补丁思路贡献") value:@"奕帆雨顺"],
-        [self creditsInfoRow:T(@"测试与反馈") value:@"xiaoli、奕帆雨顺、银果集团、开朗的2年"],
+        [self creditsInfoRow:T(@"测试与反馈") value:@"xiaoli、奕帆雨顺、银果集团、开朗的2年、梓柒"],
         [self creditsInfoRow:T(@"特别鸣谢")
-                       value:OPF(@"樱花祭喵%@\n银果集团%@",
+                       value:OPF(@"樱花祭喵%@\n银果集团%@\n梓柒%@",
                                 T(@"（为此项目提供仓库）"),
-                                T(@"（砸壳为我们提供调试、适配机会）"))],
+                                T(@"（砸壳为我们提供调试、适配机会）"),
+                                T(@"（为项目提供技术支持）"))],
     ]];
     info.axis = UILayoutConstraintAxisVertical;
     info.spacing = 16.0;
@@ -7874,6 +7880,8 @@ static NSArray<NSDictionary<NSString *, id> *> *OPShaderDetectSections(
         [self creditsRow:@"银果集团的 B 站空间" url:@"https://b23.tv/uLw0ctk"
                   action:@selector(openCreditsLink:)],
         [self creditsRow:@"开朗的2年的 B 站空间" url:@"https://b23.tv/IMDsTrm"
+                  action:@selector(openCreditsLink:)],
+        [self creditsRow:@"梓柒的 B 站空间" url:@"https://b23.tv/yG67UCA"
                   action:@selector(openCreditsLink:)],
         [self creditsRow:@"加入交流群 1125588087" url:nil action:@selector(openGroupChat)],
     ];
@@ -7911,7 +7919,7 @@ static NSArray<NSDictionary<NSString *, id> *> *OPShaderDetectSections(
 {
     return self.creditsExpanded
         ? T(@"收起贡献者链接")
-        : OPF(T(@"查看贡献者链接（%lu）"), (unsigned long)6);
+        : OPF(T(@"查看贡献者链接（%lu）"), (unsigned long)7);
 }
 
 - (void)toggleCreditsLinks
@@ -9346,6 +9354,20 @@ static int runSelfTest(void)
     if (!ok) failures++;
     printf("open   right-edge -> %s  %s\n", NSStringFromClass([hit class]).UTF8String,
            ok ? "OK(delete button)" : "FAIL(expected button)");
+
+    [row closeSwipeAnimated:NO];
+    [row setSelectionCircleStyle:NO];
+    [row setSelectedState:YES animated:NO];
+    [row openSwipeForPreview];
+    [row closeSwipeAnimated:NO];
+    if (OPModernUIEnabled()) {
+        if (!row.checkLabel.hidden) {
+            failures++;
+            printf("radio swipe-close -> legacy indicator visible  FAIL\n");
+        } else {
+            printf("radio swipe-close -> legacy indicator hidden  OK\n");
+        }
+    }
 
     OPChoiceItem *choiceItem = [[OPChoiceItem alloc] init];
     choiceItem.title = @"selected";

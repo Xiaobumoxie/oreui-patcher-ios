@@ -148,7 +148,7 @@ clang -target arm64-apple-ios12.0 -isysroot "$SDK" -fobjc-arc -O2 \
    - **仅光影**：保留 OreUI，只注入 `libhynisloader`；选择的 `.mcpack` / `.zip` 会先校验目标 material 版本和 iOS Metal，必要时自动转换为目标版本（支持目标 v26 和 1.27 预览的 v28），再导出为 `*_ios_<版本>.mcpack`。
    - “去 OreUI + 注入”如果同时选择光影包，就是“去 OreUI + 光影”；也会校验并导出光影包。
    - **光影包**一行在“去 OreUI + 注入”和“仅光影”模式显示；点它选择 `.mcpack` / `.zip`。再次点开可更换、移除或清理全部已保存光影包；移除/清理会删除 App 数据目录里对应的文件。导入的多平台合集包会自动列出 iOS/Hynis 内包供选择（如标准版/Lite）。
-3. 点「开始处理」，进度条走完会生成产物；处理中可点右上角「取消」；不需要的包在列表里**左滑 → 删除**即可清掉
+3. 点「开始处理」，进度条走完会生成产物；处理中可点右上角「取消」；不需要的包在列表里**左滑 → 删除**即可清掉。已有同名产物时不会覆盖，图形界面会自动改用 `_2`、`_3` 等新文件名。若 IPA 已保存但光影包导出失败，会保留 IPA 并显示「部分成功」；在光影导出前取消也会保留 IPA
 4. 产物出现在列表里后，**左滑 / 长按 → 分享**，用你的证书给**这个产物**签一次名再安装
 
 > 光影包：校验 Android GLSL/ESSL 与 iOS Metal 平台、`manifest.json`、`renderer/` 和 material 格式；v22/v23/v25/v26 的旧版 material 会自动转换到目标 v26 或 v28，v28 目前不能降级转换到旧版本；无法解析、加密或包含不支持的平台时会阻断。App 无法直接写入 Minecraft 沙盒，因此采用方案 B：把导出的 `.mcpack` 导入 Minecraft，在 Global Resource Packs 中启用，再安装重签后的 IPA。HynisLoader 使用 App 内已有的 1.4.3 二进制，注入路径仍是旧的 `.app` 根目录，不新增 `Frameworks/` 路径。
@@ -165,6 +165,8 @@ OreUIPatcher patch Minecraft.ipa out.ipa --inject   # 去 OreUI + 注入 dylib
 OreUIPatcher locate ./minecraftpe                   # 只定位，不写文件
 ```
 
+`out.ipa` 必须是还不存在的路径：命令行会拒绝覆盖已有文件，也会拒绝输入和输出指向同一文件。
+
 ## 7. 验证记录
 
 - 合成样本（`tools/make_fixture.py`）：定位命中 `LC_FUNCTION_STARTS-structural`，
@@ -180,14 +182,15 @@ OreUIPatcher locate ./minecraftpe                   # 只定位，不写文件
 |---|---|
 | 项目作者 | **xiaoli**、**银果集团** |
 | 逆向与补丁思路 | **奕帆雨顺** |
-| 测试与反馈 | xiaoli、奕帆雨顺、银果集团、开朗的2年 |
-| 特别鸣谢 | **樱花祭喵**（为此项目提供仓库）、**银果集团**（砸壳为我们提供调试、适配机会） |
+| 测试与反馈 | xiaoli、奕帆雨顺、银果集团、开朗的2年、梓柒 |
+| 特别鸣谢 | **樱花祭喵**（为此项目提供仓库）、**银果集团**（砸壳为我们提供调试、适配机会）、**梓柒**（为项目提供技术支持） |
 
 - 奕帆雨顺的 B 站空间：<https://space.bilibili.com/498528472/>
 - 樱花祭喵的 B 站空间：<https://space.bilibili.com/648037057>
 - xiaoli 的 B 站空间：<https://b23.tv/tUm3CPv>
 - 银果集团的 B 站空间：<https://b23.tv/uLw0ctk>
 - 开朗的2年的 B 站空间：<https://b23.tv/IMDsTrm>
+- 梓柒的 B 站空间：<https://b23.tv/yG67UCA>
 - 反馈 & 交流 QQ 群：**1125588087**
 
 本界面版由原「Minecraft iOS IPA Ore UI 自动处理工具 1.0.1」重制而来，打补丁思路与三个 dylib 均来自原作者。
