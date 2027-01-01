@@ -7003,7 +7003,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
             } else {
                 out = [eng patchIPA:src dylibs:dylibs bundleID:bundleID error:&err];
             }
-            cancelled = eng.cancelled || (packPath.length && OPCancelRequested());
+            cancelled = eng.cancelled || (out && packPath.length && OPCancelRequested());
         }
 
         if (out && packPath.length && target && !cancelled) {
