@@ -20,6 +20,7 @@
 #include <sys/utsname.h>
 #include <sys/stat.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 
 #include "macho.h"
@@ -1064,7 +1065,7 @@ static NSString *OPProductKind(NSString *name)
     if (split.location != NSNotFound) {
         NSString *number = [stem substringFromIndex:NSMaxRange(split)];
         NSCharacterSet *digits = [NSCharacterSet characterSetWithCharactersInString:@"0123456789"];
-        if (![number hasPrefix:@"0"] && number.integerValue >= 2 &&
+        if (![number hasPrefix:@"0"] && number.integerValue >= 2 && number.integerValue <= INT_MAX &&
             [number rangeOfCharacterFromSet:digits.invertedSet].location == NSNotFound) {
             stem = [stem substringToIndex:split.location];
         }
@@ -1080,6 +1081,7 @@ static NSString *OPProductKind(NSString *name)
 @property (nonatomic, copy) NSString *cliDestination;
 @property (nonatomic, assign) BOOL pendingShaderExport;
 @property (nonatomic, weak) id<OPEngineDelegate> delegate;
+@property (nonatomic, strong) NSMutableArray<NSString *> *extensionPlists;
 @property (nonatomic, copy) NSString *workBinary;
 @property (nonatomic, copy) NSString *workPlist;
 @property (nonatomic, assign) BOOL cancelled;
@@ -1181,11 +1183,18 @@ static int OPZipProgressCallback(void *ctx, uint64_t done, uint64_t total)
     if (d && [d respondsToSelector:@selector(engineProgress:status:)]) [d engineProgress:p status:s];
 }
 
-- (NSString *)fail:(NSString *)msg error:(NSString **)errorOut
+- (void)cleanupWorkFiles
 {
     NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *path in self.extensionPlists) [fm removeItemAtPath:path error:NULL];
+    self.extensionPlists = nil;
     if (self.workBinary) { [fm removeItemAtPath:self.workBinary error:NULL]; self.workBinary = nil; }
     if (self.workPlist)  { [fm removeItemAtPath:self.workPlist error:NULL];  self.workPlist = nil; }
+}
+
+- (NSString *)fail:(NSString *)msg error:(NSString **)errorOut
+{
+    [self cleanupWorkFiles];
     if (errorOut) *errorOut = msg;
     return nil;
 }
@@ -1336,12 +1345,14 @@ static int OPZipProgressCallback(void *ctx, uint64_t done, uint64_t total)
 
         // 扩展（.appex）也要跟着改，否则会被当成原 App 的一部分
         NSString *pluginPrefix = [appDir stringByAppendingString:@"/PlugIns/"];
+        self.extensionPlists = [NSMutableArray array];
         int extIndex = 0;
         for (size_t i = 0; i < zr.n; i++) {
             NSString *n = [NSString stringWithUTF8String:zr.ents[i].name];
             if (![n hasPrefix:pluginPrefix] || ![n hasSuffix:@"/Info.plist"]) continue;
             NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:
                              [NSString stringWithFormat:@"op_ext_%@_%d.plist", workID, extIndex++]];
+            [self.extensionPlists addObject:tmp];
             if (zip_extract(&zr, i, tmp.fileSystemRepresentation, err, sizeof(err)) != 0) continue;
             NSData *d = [NSData dataWithContentsOfFile:tmp];
             id parsed = d ? [NSPropertyListSerialization propertyListWithData:d
@@ -1501,11 +1512,17 @@ static int OPZipProgressCallback(void *ctx, uint64_t done, uint64_t total)
         outPath = [dir stringByAppendingPathComponent:OPF(@"%@%@.ipa", stem, suffix)];
         int n = 2;
         while ([[NSFileManager defaultManager] fileExistsAtPath:outPath]) {
-            outPath = [dir stringByAppendingPathComponent:OPF(@"%@%@_%d.ipa", stem, suffix, n++)];
+            if (n < 2) {
+                zip_close(&zr);
+                return [self fail:T(@"无法创建输出文件") error:errorOut];
+            }
+            outPath = [dir stringByAppendingPathComponent:OPF(@"%@%@_%d.ipa", stem, suffix, n)];
+            n = n == INT_MAX ? 0 : n + 1;
         }
     }
     // 独立临时名，避免清理同名旧文件；在目标目录内原子发布。
-    tmpOutPath = [outPath stringByAppendingFormat:@".%@.partial", NSUUID.UUID.UUIDString];
+    tmpOutPath = [outPath.stringByDeletingLastPathComponent stringByAppendingPathComponent:
+                  [NSUUID.UUID.UUIDString stringByAppendingString:@".partial"]];
 
     OPDebugEng(@"输出 → %@", outPath.lastPathComponent);
     if (zw_open(&zw, tmpOutPath.fileSystemRepresentation, err, sizeof(err)) != 0) {
@@ -1651,9 +1668,7 @@ static int OPZipProgressCallback(void *ctx, uint64_t done, uint64_t total)
         return [self fail:OPF(@"无法保存输出文件：%@", [NSString stringWithUTF8String:strerror(saved)]) error:errorOut];
     }
 
-    [[NSFileManager defaultManager] removeItemAtPath:self.workBinary error:NULL];
-    [[NSFileManager defaultManager] removeItemAtPath:self.workPlist error:NULL];
-    self.workBinary = nil; self.workPlist = nil;
+    [self cleanupWorkFiles];
 
     NSDictionary *outAttrs = [[NSFileManager defaultManager] attributesOfItemAtPath:outPath error:NULL];
     unsigned long long outSize = [outAttrs[NSFileSize] unsignedLongLongValue];
@@ -7014,7 +7029,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
             } else if (out && packPath.length && !packOut) {
                 status = T(@"部分成功：已保留 IPA，光影包导出失败");
                 [self appendLog:status];
-                [self appendLog:OPF(@"✗ 光影包导出失败：%@", packError ?: T(@"未知错误"))];
+                [self appendLog:OPF(@"✗ 光影包导出失败：%@", T(packError ?: @"未知错误"))];
             } else if (out) {
                 status = packOut ? OPF(@"完成：%@ + 光影包", out.lastPathComponent)
                                  : OPF(@"完成：%@", out.lastPathComponent);

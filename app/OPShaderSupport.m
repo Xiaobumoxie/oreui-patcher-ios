@@ -530,6 +530,19 @@ static BOOL OPCopyShader(NSString *source, NSString *partial, BOOL (*cancelled)(
     return ok && !cancelled();
 }
 
+// 最后一次检查是取消截止点。开始正式保存后不撤销已发布的文件。
+static BOOL OPPublishShader(NSString *partial, NSString *dest, BOOL (*cancelled)(void),
+                            NSString **errorOut)
+{
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSError *error = nil;
+    BOOL stopped = cancelled();
+    if (!stopped && [fm moveItemAtPath:partial toPath:dest error:&error]) return YES;
+    [fm removeItemAtPath:partial error:NULL];
+    OPSetError(errorOut, stopped ? @"已取消" : error.localizedDescription);
+    return NO;
+}
+
 + (nullable OPShaderExportResult *)exportPack:(NSString *)packPath
                                   toDirectory:(NSString *)directory
                                 targetVersion:(NSString *)targetVersion
@@ -558,8 +571,8 @@ static BOOL OPCopyShader(NSString *source, NSString *partial, BOOL (*cancelled)(
         dest = [directory stringByAppendingPathComponent:
                 [NSString stringWithFormat:@"%@_ios_%@_%d.mcpack", stem, version, n++]];
     }
-    NSError *e = nil;
-    NSString *partial = [dest stringByAppendingFormat:@".%@.partial", NSUUID.UUID.UUIDString];
+    NSString *partial = [directory stringByAppendingPathComponent:
+                         [NSUUID.UUID.UUIDString stringByAppendingString:@".partial"]];
 
     zip_reader scan;
     memset(&scan, 0, sizeof(scan));
@@ -603,13 +616,12 @@ static BOOL OPCopyShader(NSString *source, NSString *partial, BOOL (*cancelled)(
     result.convertedMaterialCount = 0;
 
     if (!needsConversion) {
-        if (!OPCopyShader(packPath, partial, cancelled) || cancelled() ||
-            ![fm moveItemAtPath:partial toPath:dest error:&e]) {
+        if (!OPCopyShader(packPath, partial, cancelled)) {
             [fm removeItemAtPath:partial error:NULL];
-            OPSetError(errorOut, cancelled() ? @"已取消" : [NSString stringWithFormat:@"复制光影包失败：%@",
-                                  e.localizedDescription ?: @"未知错误"]);
+            OPSetError(errorOut, cancelled() ? @"已取消" : @"复制光影包失败");
             return nil;
         }
+        if (!OPPublishShader(partial, dest, cancelled, errorOut)) return nil;
         return result;
     }
 
@@ -624,6 +636,7 @@ static BOOL OPCopyShader(NSString *source, NSString *partial, BOOL (*cancelled)(
     char werr[512] = {0};
     if (zw_open(&zw, partial.fileSystemRepresentation, werr, sizeof(werr)) != 0) {
         zip_close(&zr);
+        [fm removeItemAtPath:partial error:NULL];
         OPSetError(errorOut, [NSString stringWithFormat:@"无法创建光影包：%s", werr]);
         return nil;
     }
@@ -719,18 +732,12 @@ static BOOL OPCopyShader(NSString *source, NSString *partial, BOOL (*cancelled)(
     int closeResult = fclose(zw.f);
     zw.f = NULL;
     zw_abort(&zw);
-    if (closeResult != 0 || cancelled()) {
+    if (closeResult != 0) {
         [fm removeItemAtPath:partial error:NULL];
-        OPSetError(errorOut, cancelled() ? @"已取消" : @"关闭光影包失败");
+        OPSetError(errorOut, @"关闭光影包失败");
         return nil;
     }
-    if (![fm moveItemAtPath:partial toPath:dest error:&e]) {
-        [fm removeItemAtPath:partial error:NULL];
-        OPSetError(errorOut, [NSString stringWithFormat:@"复制光影包失败：%@",
-                              e.localizedDescription ?: @"未知错误"]);
-        return nil;
-    }
-    result.path = dest;
+    if (!OPPublishShader(partial, dest, cancelled, errorOut)) return nil;
     result.convertedMaterialCount = converted;
     return result;
 }

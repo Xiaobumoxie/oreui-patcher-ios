@@ -258,3 +258,5 @@
 "已取消光影导出，已保留 IPA" = "Shader export cancelled; IPA kept";
 "部分成功：已保留 IPA，光影包导出失败" = "Partial success: IPA kept, shader export failed";
 "正在导出光影包…" = "Exporting shader pack…";
+"关闭光影包失败" = "Failed to close shader pack";
+"复制光影包失败" = "Failed to copy shader pack";
