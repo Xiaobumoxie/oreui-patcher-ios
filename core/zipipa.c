@@ -446,7 +446,7 @@ static uint16_t clean_extra(const uint8_t *extra, uint16_t len, uint8_t *out, ui
     return o;
 }
 
-static int append_central(zip_writer *zw, zip_entry *e, uint64_t lho, uint32_t crc,
+static int append_central(zip_writer *zw, zip_entry *e, uint16_t method, uint64_t lho, uint32_t crc,
                           uint32_t csize, uint32_t usize, const uint8_t *name, uint16_t nlen,
                           const uint8_t *extra, uint16_t elen)
 {
@@ -456,7 +456,7 @@ static int append_central(zip_writer *zw, zip_entry *e, uint64_t lho, uint32_t c
     w16(h + 4, e->vmade);
     w16(h + 6, e->vneed ? e->vneed : 20);
     w16(h + 8, e->flags & 0xF7FF);
-    w16(h + 10, e->method);
+    w16(h + 10, method);
     w16(h + 12, e->mtime);
     w16(h + 14, e->mdate);
     w32(h + 16, crc);
@@ -549,7 +549,7 @@ int zw_copy_entry(zip_writer *zw, zip_reader *zr, size_t idx, char *err, size_t 
         }
     }
 
-    int rc = append_central(zw, e, lho, e->crc, e->csize, e->usize, lname, lnlen, cleanbuf, clen);
+    int rc = append_central(zw, e, e->method, lho, e->crc, e->csize, e->usize, lname, lnlen, cleanbuf, clen);
     free(lname);
     free(lextra);
     if (rc != 0) { seterr(err, errlen, "out of memory"); return -1; }
@@ -592,7 +592,7 @@ int zw_replace_entry(zip_writer *zw, zip_reader *zr, size_t idx, const char *src
     w32(h, SIG_LOCAL);
     w16(h + 4, 20);
     w16(h + 6, 0);
-    w16(h + 8, 8);                 /* deflate */
+    w16(h + 8, Z_DEFLATED);
     w16(h + 10, e->mtime);
     w16(h + 12, e->mdate);
     w16(h + 26, lnlen);
@@ -669,7 +669,7 @@ int zw_replace_entry(zip_writer *zw, zip_reader *zr, size_t idx, const char *src
     fseeko(zw->f, (off_t)save, SEEK_SET);
     if (!ok) { free(lname); free(lextra); seterr(err, errlen, "rewrite header failed"); return -1; }
 
-    int rc2 = append_central(zw, e, lho, (uint32_t)crc, csize, (uint32_t)usize, lname, lnlen, cleanbuf, clen);
+    int rc2 = append_central(zw, e, Z_DEFLATED, lho, (uint32_t)crc, csize, (uint32_t)usize, lname, lnlen, cleanbuf, clen);
     free(lname);
     free(lextra);
     if (rc2 != 0) { seterr(err, errlen, "out of memory"); return -1; }
